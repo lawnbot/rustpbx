@@ -5384,6 +5384,16 @@ impl SipSession {
         ),
         CalleeError,
     > {
+        if self.target_in_dnd(target) {
+            info!(session_id = %self.id,
+                target = %target.aor,
+                "Target is in Do-Not-Disturb; failing the dial as busy (dnd_action = busy)"
+            );
+            return Err(into_callee_err(
+                &rsipstack::sip::StatusCode::BusyHere,
+                Some("Do Not Disturb".to_string()),
+            ));
+        }
         let caller = self.context.dialplan.caller.clone().ok_or_else(|| {
             into_callee_err(
                 &rsipstack::sip::StatusCode::ServerInternalError,
@@ -9842,6 +9852,8 @@ if self.meta.transferred
             )
         })?;
 
+        // A fork target skipped for DND; reported when nothing else was dialed.
+        let mut dnd_busy: Option<CalleeError> = None;
         for (idx, target) in targets.iter().enumerate() {
             let leg_id_str = format!("fork-{idx}");
             let (invite_option, callee_uri, _callee_call_id, _routed_via_home_proxy) = match self
@@ -9850,6 +9862,10 @@ if self.meta.transferred
             {
                 Ok(res) => res,
                 Err(e) => {
+                    if e.0 == StatusCode::BusyHere.code() {
+                        dnd_busy = Some(e);
+                        continue;
+                    }
                     warn!(session_id = %self.context.session_id, error = ?e, "Failed to build invite option for fork");
                     continue;
                 }
@@ -9861,6 +9877,12 @@ if self.meta.transferred
                 let result = dlg.do_invite(invite_option, fork_tx).await;
                 (idx, result, callee_uri)
             });
+        }
+
+        if fork_set.is_empty()
+            && let Some(busy) = dnd_busy
+        {
+            return Err(busy);
         }
 
         // If the caller hasn't confirmed yet, send 180 Ringing before forking
@@ -18710,6 +18732,19 @@ impl SipSession {
                 Err(anyhow!("Failed to send SIP NOTIFY: {}", e))
             }
         }
+    }
+
+    /// `dnd_action = busy` and the target's user is in Do-Not-Disturb
+    /// presence. The presence identity is the registered AoR's user part.
+    fn target_in_dnd(&self, target: &crate::call::Location) -> bool {
+        if self.server.proxy_config.load().dnd_action != crate::config::DndAction::Busy {
+            return false;
+        }
+        let aor = target.registered_aor.as_ref().unwrap_or(&target.aor);
+        aor.user().is_some_and(|user| {
+            self.server.presence_manager.get_state(user).status
+                == crate::proxy::presence::PresenceStatus::Dnd
+        })
     }
 
     async fn handle_send_sip_options_ping(&mut self) -> Result<()> {
