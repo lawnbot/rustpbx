@@ -299,6 +299,14 @@ media_proxy = "auto"
 # the PBX automatically falls back to the B2BUA path. Transfers issued with
 # wait_for_result=true always use B2BUA. Hot-reloadable.
 # blind_transfer_use_refer = false
+
+# Call pickup. Dialing <pickup_prefix><extension> (e.g. **201) answers the
+# call currently ringing at that extension: the ringing phone stops and the
+# caller is connected to the picking phone. Unset (default) disables the
+# feature code. BLF pickup (the phone sends INVITE with Replaces naming the
+# ringing dialog it learned from the dialog event package) works regardless.
+# Hot-reloadable.
+# pickup_prefix = "**"
 # Base directory for generated routing/trunk/ACL files
 generated_dir = "./config"
 routes_files = ["config/routes/*.toml"]
