@@ -30,8 +30,9 @@ pub struct Model {
     pub call_forwarding_mode: Option<String>,
     pub call_forwarding_destination: Option<String>,
     pub call_forwarding_timeout: Option<i32>,
-    /// Do-Not-Disturb, set through the REST API or the console. Persistent,
-    /// unlike the volatile presence status it is projected into.
+    /// Do-Not-Disturb, set from the phone (feature code / key sync), the
+    /// REST API or the console. Persistent, unlike the volatile presence
+    /// status it is projected into.
     #[sea_orm(default_value = false)]
     pub do_not_disturb: bool,
     #[sea_orm(column_type = "DateTime")]

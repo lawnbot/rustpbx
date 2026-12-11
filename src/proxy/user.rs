@@ -32,6 +32,9 @@ pub trait UserBackend: Send + Sync {
     async fn create_user(&self, _user: SipUser) -> Result<()> {
         Ok(())
     }
+    /// Forget any cached copy of `username` (its record changed, e.g. call
+    /// forwarding set from the phone). Backends without a cache ignore it.
+    fn invalidate(&self, _username: &str) {}
 }
 
 pub struct MemoryUserBackend {
@@ -289,6 +292,12 @@ impl UserBackend for ChainedUserBackend {
             Err(err)
         } else {
             Ok(())
+        }
+    }
+
+    fn invalidate(&self, username: &str) {
+        for backend in &self.backends {
+            backend.invalidate(username);
         }
     }
 }
