@@ -97,6 +97,75 @@ archive_time = "03:00:00"
 retention_days = 90
 ```
 
+## Provisioning 插件
+
+桌面话机零接触配置：SIP 账号、BLF 按键、远程电话簿和功能键同步。在控制台
+（**话机配置**）中按 MAC 地址分配话机，话机从 `<path>/<vendor>/<file>` 获取配置；
+将 DHCP 选项 66（或话机的自动配置地址）指向
+`http://<pbx>:<http-port>/provision/<vendor>/`。
+
+| 厂商 | 状态 | 线路 | 文件 |
+|------|------|------|------|
+| Yealink（桌面话机、AX83H Wi-Fi 手柄） | 已测试 | 16 | `<mac>.boot`、`<mac>.cfg`、`y0000000000xx.cfg` |
+| Snom | 未测试 | 12 | `<mac>.xml`、`snom<model>.htm` |
+| Grandstream | 未测试 | 2 | `cfg<mac>.xml`、`cfg<mac>` |
+| Fanvil | 未测试 | 1 | `<mac>.cfg`、`f0<model>.cfg` |
+
+Yealink 话机通过 PnP、DHCP（自定义选项，其次选项 66，再次选项 43）或话机中的静态设置
+（网页：*Auto Provision → Server URL*）获取地址。较新的固件（如 AX83H）首先请求 `<mac>.boot`，
+插件为已分配的设备返回包含 `<mac>.cfg` 的引导文件。
+
+未测试的厂商依据厂商文档实现，请对照话机型号的管理手册核对配置项，或提供自定义模板。
+
+```toml
+[proxy]
+addons = ["provisioning"]
+
+[addons.provisioning]
+# 必填：仅允许这些网段获取配置（仅限局域网）。列表为空时拒绝所有请求。
+allowed_ips = ["192.168.10.0/24"]
+# path = "/provision"
+# require_tls = false
+# 设备无需密码获取首次配置的时间窗口（分钟）
+# setup_window_mins = 30
+# 写入话机的 SIP 服务器/端口（默认：话机访问配置地址所用的主机名，以及 [proxy] udp_port）
+# sip_server = "pbx.example.lan"
+# sip_port = 5060
+# transport = "udp"            # udp | tcp | tls
+# 远程电话簿（见 phonebook 插件），话机使用第一条线路的 SIP 凭据认证；{vendor} 会被替换
+# phonebook_url = "http://pbx.example.lan:8080/phonebook/{vendor}.xml"
+# phonebook_name = "Phonebook"
+# DND / 呼叫转移按键同步（[proxy.feature_codes]）
+# feature_key_sync = false
+# time_zone = "+1"
+# time_zone_name = "Germany(Berlin)"
+# ntp_server = "pool.ntp.org"
+# language = "German"
+# 未单独设置 BLF 时：第一条线路所在部门的同事，最多 blf_max 个
+# blf_auto_department = true
+# blf_max = 10
+# 模板覆盖：<template_dir>/<vendor>.j2（minijinja）替换内置格式
+# template_dir = "config/provisioning"
+# 话机每 N 分钟重新获取配置，控制台的修改无需重启即可生效（未变化的文件会被话机跳过）。0 = 仅开机时获取
+# resync_interval_mins = 1440
+# Yealink static.auto_provision.custom.protect：true 时话机本地修改优先，false 时以 PBX 为准。不设置则使用话机默认值
+# protect_local_settings = false
+```
+
+`<mac>.boot` 文件设置 `overwrite_mode = 1`：在控制台中删除的按键或设置（如 BLF 按键）在话机上恢复为出厂默认值。
+
+### 安全
+
+配置中包含 SIP 密码：
+
+* 仅服务 `allowed_ips` 内的客户端；仅已分配的 MAC 获得配置（其他返回 404）。
+* 添加设备或点击 **允许配置** 会打开配置窗口（`setup_window_mins`）。窗口内话机可无凭据获取一次配置，
+  该配置会向话机写入随机的设备配置密码（Yealink 为 `static.auto_provision.server.*`）。
+  之后每次获取都必须使用该密码认证（HTTP Basic，用户名为 MAC），首次认证成功后窗口关闭。
+* 错过窗口或话机已重置：再次点击 **允许配置**，会清除设备密码，话机可重新配置。
+* 错误密码计入 `[security.bans]`，被封禁的来源会被拒绝。获取记录（时间、IP、User-Agent）显示在控制台中。
+* 话机通过 HTTPS 获取时可设置 `require_tls = true`。
+
 ## Wholesale 插件
 
 在代理配置中启用该插件。

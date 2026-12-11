@@ -69,6 +69,10 @@ impl AddonRegistry {
         #[cfg(feature = "addon-transcript")]
         addons.push(Arc::new(super::transcript::TranscriptAddon::new()));
 
+        // Provisioning Addon
+        #[cfg(feature = "addon-provisioning")]
+        addons.push(Arc::new(super::provisioning::ProvisioningAddon::new()));
+
         // Queue Addon
         addons.push(Arc::new(super::queue::QueueAddon::new()));
 

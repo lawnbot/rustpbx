@@ -1,0 +1,282 @@
+{% extends "console/layout.html" %}
+{% block title %}{{ "provisioning.title" | t }} · {{ site_name | default('RustPBX') }}{% endblock %}
+{% block content %}
+<div class="p-6">
+    <div class="mx-auto max-w-7xl space-y-6" x-data='provisioningPage({
+            vendors: {{ vendors | tojson }},
+            fetchPath: {{ fetch_path | tojson }},
+            windowMins: {{ setup_window_mins | tojson }}
+        })' x-init="load()">
+
+        <header class="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+            <div>
+                <p class="text-[11px] font-semibold uppercase tracking-wide text-sky-600">{{ "provisioning.subtitle" | t }}</p>
+                <h1 class="text-2xl font-semibold text-slate-900">{{ "provisioning.title" | t }}</h1>
+                <p class="text-sm text-slate-500">{{ "provisioning.subtitle_desc" | t }}</p>
+            </div>
+            <button type="button" @click="openCreate()"
+                class="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-sky-500">
+                {{ "provisioning.add_device" | t }}
+            </button>
+        </header>
+
+        {% if not acl_configured %}
+        <div class="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+            {{ "provisioning.acl_missing" | t }}
+        </div>
+        {% endif %}
+
+        <div class="rounded-xl bg-white p-4 text-sm text-slate-600 shadow-sm ring-1 ring-black/5">
+            <span>{{ "provisioning.fetch_url_hint" | t }}</span>
+            <code class="ml-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs"
+                x-text="location.origin + fetchPath + '/<vendor>/'"></code>
+        </div>
+
+        <template x-if="error">
+            <div class="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" x-text="error"></div>
+        </template>
+
+        <div class="overflow-hidden rounded-xl bg-white shadow-sm ring-1 ring-black/5">
+            <table class="min-w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    <tr>
+                        <th class="px-4 py-3">{{ "provisioning.col_device" | t }}</th>
+                        <th class="px-4 py-3">{{ "provisioning.col_lines" | t }}</th>
+                        <th class="px-4 py-3">{{ "provisioning.col_status" | t }}</th>
+                        <th class="px-4 py-3">{{ "provisioning.col_last_fetch" | t }}</th>
+                        <th class="px-4 py-3 text-right"></th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    <template x-if="!loading && devices.length === 0">
+                        <tr><td colspan="5" class="px-4 py-8 text-center text-slate-400">{{ "provisioning.empty" | t }}</td></tr>
+                    </template>
+                    <template x-for="d in devices" :key="d.id">
+                        <tr>
+                            <td class="px-4 py-3">
+                                <div class="font-semibold text-slate-900" x-text="d.label || formatMac(d.mac)"></div>
+                                <div class="font-mono text-xs text-slate-500" x-text="formatMac(d.mac)"></div>
+                                <div class="text-xs text-slate-500">
+                                    <span x-text="vendorName(d.vendor)"></span>
+                                    <span x-show="d.model" x-text="' · ' + d.model"></span>
+                                    <span x-show="!vendorTested(d.vendor)"
+                                        class="ml-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">{{ "provisioning.untested" | t }}</span>
+                                </div>
+                            </td>
+                            <td class="px-4 py-3">
+                                <template x-for="(id, i) in d.line_ids" :key="id">
+                                    <div class="text-xs"><span class="text-slate-400" x-text="(i + 1) + ': '"></span><span x-text="extLabel(id)"></span></div>
+                                </template>
+                            </td>
+                            <td class="px-4 py-3">
+                                <span x-show="d.armed" class="rounded-full bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-700"
+                                    x-text="tr('status_armed') + ' ' + formatTime(d.armed_until)"></span>
+                                <span x-show="!d.armed && d.has_secret" class="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-700">{{ "provisioning.status_ready" | t }}</span>
+                                <span x-show="!d.armed && !d.has_secret" class="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-600">{{ "provisioning.status_closed" | t }}</span>
+                            </td>
+                            <td class="px-4 py-3 text-xs text-slate-500">
+                                <div x-text="d.last_fetch_at ? formatTime(d.last_fetch_at) : '—'"></div>
+                                <div class="font-mono" x-text="d.last_ip || ''"></div>
+                                <div class="max-w-[16rem] truncate" :title="d.last_user_agent" x-text="d.last_user_agent || ''"></div>
+                            </td>
+                            <td class="space-x-2 whitespace-nowrap px-4 py-3 text-right">
+                                <button type="button" x-show="!d.armed" @click="arm(d, true)"
+                                    class="rounded-lg border border-sky-200 px-3 py-1 text-xs font-semibold text-sky-700 hover:bg-sky-50">{{ "provisioning.allow_setup" | t }}</button>
+                                <button type="button" x-show="d.armed" @click="arm(d, false)"
+                                    class="rounded-lg border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50">{{ "provisioning.close_setup" | t }}</button>
+                                <button type="button" @click="openEdit(d)"
+                                    class="rounded-lg border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50">{{ "provisioning.edit" | t }}</button>
+                                <button type="button" @click="remove(d)"
+                                    class="rounded-lg border border-rose-200 px-3 py-1 text-xs font-semibold text-rose-600 hover:bg-rose-50">{{ "provisioning.delete" | t }}</button>
+                            </td>
+                        </tr>
+                    </template>
+                </tbody>
+            </table>
+        </div>
+
+        <!-- Create / edit dialog -->
+        <div x-show="form" x-cloak class="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4">
+            <template x-if="form">
+                <div class="w-full max-w-2xl space-y-4 rounded-xl bg-white p-6 shadow-xl" @keydown.escape.window="form = null">
+                    <h2 class="text-lg font-semibold text-slate-900"
+                        x-text="form.id ? tr('edit_device') : tr('add_device')"></h2>
+                    <div class="grid gap-4 sm:grid-cols-2">
+                        <label class="block text-sm">
+                            <span class="font-semibold text-slate-700">{{ "provisioning.field_mac" | t }}</span>
+                            <input type="text" x-model="form.mac" placeholder="80:5e:c0:12:34:56"
+                                class="mt-1 w-full rounded-lg border-slate-300 font-mono text-sm">
+                        </label>
+                        <label class="block text-sm">
+                            <span class="font-semibold text-slate-700">{{ "provisioning.field_vendor" | t }}</span>
+                            <select x-model="form.vendor" class="mt-1 w-full rounded-lg border-slate-300 text-sm">
+                                <template x-for="v in vendors" :key="v.id">
+                                    <option :value="v.id" :selected="v.id === form.vendor"
+                                        x-text="vendorName(v.id) + (v.tested ? '' : ' (' + tr('untested') + ')')"></option>
+                                </template>
+                            </select>
+                        </label>
+                        <label class="block text-sm">
+                            <span class="font-semibold text-slate-700">{{ "provisioning.field_model" | t }}</span>
+                            <input type="text" x-model="form.model" placeholder="AX83H"
+                                class="mt-1 w-full rounded-lg border-slate-300 text-sm">
+                        </label>
+                        <label class="block text-sm">
+                            <span class="font-semibold text-slate-700">{{ "provisioning.field_label" | t }}</span>
+                            <input type="text" x-model="form.label" class="mt-1 w-full rounded-lg border-slate-300 text-sm">
+                        </label>
+                    </div>
+
+                    <div class="space-y-2">
+                        <div class="text-sm font-semibold text-slate-700">
+                            {{ "provisioning.field_lines" | t }}
+                            <span class="font-normal text-slate-400" x-text="'(max. ' + maxLines(form.vendor) + ')'"></span>
+                        </div>
+                        <template x-for="(line, i) in form.lines" :key="i">
+                            <div class="flex items-center gap-2">
+                                <span class="w-6 text-xs text-slate-400" x-text="i + 1"></span>
+                                <select x-model.number="form.lines[i]" class="flex-1 rounded-lg border-slate-300 text-sm">
+                                    <option value="">—</option>
+                                    <template x-for="e in extensions" :key="e.id">
+                                        <option :value="e.id" :selected="e.id === form.lines[i]" x-text="extText(e)"></option>
+                                    </template>
+                                </select>
+                                <button type="button" @click="form.lines.splice(i, 1)"
+                                    class="rounded px-2 text-slate-400 hover:text-rose-600">×</button>
+                            </div>
+                        </template>
+                        <button type="button" x-show="form.lines.length < maxLines(form.vendor)" @click="form.lines.push('')"
+                            class="text-xs font-semibold text-sky-700 hover:underline">{{ "provisioning.add_line" | t }}</button>
+                    </div>
+
+                    <div class="space-y-2">
+                        <label class="flex items-center gap-2 text-sm">
+                            <input type="checkbox" x-model="form.blfAuto" class="rounded border-slate-300 text-sky-600">
+                            <span class="font-semibold text-slate-700">{{ "provisioning.field_blf_auto" | t }}</span>
+                        </label>
+                        <p class="text-xs text-slate-500">{{ "provisioning.field_blf_auto_desc" | t }}</p>
+                        <input x-show="!form.blfAuto" type="text" x-model="form.blfText" placeholder="101, 102, 103"
+                            class="w-full rounded-lg border-slate-300 font-mono text-sm">
+                    </div>
+
+                    <p x-show="!form.id" class="rounded-lg bg-sky-50 p-3 text-xs text-sky-800"
+                        x-text="tr('setup_window_hint').replace('{mins}', windowMins)"></p>
+
+                    <template x-if="formError">
+                        <div class="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" x-text="formError"></div>
+                    </template>
+
+                    <div class="flex justify-end gap-2">
+                        <button type="button" @click="form = null"
+                            class="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600">{{ "provisioning.cancel" | t }}</button>
+                        <button type="button" @click="save()" :disabled="saving"
+                            class="rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50">{{ "provisioning.save" | t }}</button>
+                    </div>
+                </div>
+            </template>
+        </div>
+    </div>
+</div>
+
+<script>
+    function provisioningPage(opts) {
+        const api = '{{ api_prefix | safe }}/provisioning/devices';
+        const t = (window.__i18n_t || {}).provisioning || {};
+        const names = { yealink: 'Yealink', snom: 'Snom', grandstream: 'Grandstream', fanvil: 'Fanvil' };
+        return {
+            vendors: opts.vendors,
+            fetchPath: opts.fetchPath,
+            windowMins: opts.windowMins,
+            devices: [],
+            extensions: [],
+            loading: true,
+            error: null,
+            form: null,
+            formError: null,
+            saving: false,
+            tr(key) { return t[key] || key; },
+            vendorName(id) { return names[id] || id; },
+            vendorTested(id) { return (this.vendors.find(v => v.id === id) || {}).tested; },
+            maxLines(id) { return (this.vendors.find(v => v.id === id) || {}).max_lines || 1; },
+            formatMac(mac) { return (mac || '').match(/.{1,2}/g)?.join(':') || ''; },
+            formatTime(ts) { return ts ? new Date(ts).toLocaleString() : ''; },
+            extText(e) { return e.extension + (e.display_name ? ' – ' + e.display_name : '') + (e.login_disabled ? ' (' + this.tr('disabled') + ')' : ''); },
+            extLabel(id) {
+                const e = this.extensions.find(x => x.id === id);
+                return e ? this.extText(e) : '#' + id;
+            },
+            async request(url, method, body) {
+                const res = await fetch(url, {
+                    method,
+                    headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+                    body: body === undefined ? undefined : JSON.stringify(body),
+                });
+                if (res.status === 204) return null;
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data?.message || data?.error || res.statusText);
+                return data;
+            },
+            async load() {
+                this.loading = true;
+                try {
+                    const data = await this.request(api, 'GET');
+                    this.devices = data.devices || [];
+                    this.extensions = data.extensions || [];
+                    this.error = null;
+                } catch (e) {
+                    this.error = this.tr('load_error') + ': ' + e.message;
+                } finally {
+                    this.loading = false;
+                }
+            },
+            openCreate() {
+                this.formError = null;
+                this.form = { id: null, mac: '', vendor: 'yealink', model: '', label: '', lines: [''], blfAuto: true, blfText: '' };
+            },
+            openEdit(d) {
+                this.formError = null;
+                this.form = {
+                    id: d.id, mac: this.formatMac(d.mac), vendor: d.vendor, model: d.model || '', label: d.label || '',
+                    lines: [...d.line_ids], blfAuto: d.blf_numbers == null, blfText: (d.blf_numbers || []).join(', '),
+                };
+            },
+            async save() {
+                const f = this.form;
+                const body = {
+                    mac: f.mac, vendor: f.vendor, model: f.model, label: f.label,
+                    lines: f.lines.filter(x => x !== '' && x != null).map(Number),
+                    blf: f.blfAuto ? null : f.blfText.split(/[\s,;]+/).filter(Boolean),
+                };
+                this.saving = true;
+                try {
+                    if (f.id) await this.request(api + '/' + f.id, 'PATCH', body);
+                    else await this.request(api, 'PUT', body);
+                    this.form = null;
+                    await this.load();
+                } catch (e) {
+                    this.formError = e.message;
+                } finally {
+                    this.saving = false;
+                }
+            },
+            async arm(d, open) {
+                try {
+                    await this.request(api + '/' + d.id + (open ? '/arm' : '/disarm'), 'POST');
+                    await this.load();
+                } catch (e) {
+                    this.error = e.message;
+                }
+            },
+            async remove(d) {
+                if (!confirm(this.tr('delete_confirm'))) return;
+                try {
+                    await this.request(api + '/' + d.id, 'DELETE');
+                    await this.load();
+                } catch (e) {
+                    this.error = e.message;
+                }
+            },
+        };
+    }
+</script>
+{% endblock %}

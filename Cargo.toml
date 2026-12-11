@@ -61,6 +61,7 @@ commerce = ["console"]
 addon-acme = ["console", "instant-acme"]
 addon-archive = ["console", "dep:async-compression", "dep:csv-async"]
 addon-transcript = ["console"]
+addon-provisioning = ["console"]
 addon-observability = ["metrics-exporter-prometheus"]
 
 default = [
@@ -69,6 +70,7 @@ default = [
     "addon-transcript",
     "addon-archive",
     "addon-observability",
+    "addon-provisioning",
 ]
 
 
