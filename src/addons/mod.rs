@@ -472,6 +472,8 @@ pub mod acme;
 pub mod phonebook;
 #[cfg(feature = "addon-archive")]
 pub mod archive;
+#[cfg(feature = "addon-provisioning")]
+pub mod provisioning;
 #[cfg(feature = "addon-transcript")]
 pub mod transcript;
 pub mod queue;

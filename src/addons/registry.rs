@@ -73,6 +73,10 @@ impl AddonRegistry {
         #[cfg(feature = "addon-phonebook")]
         addons.push(Arc::new(super::phonebook::PhonebookAddon::new()));
 
+        // Provisioning Addon
+        #[cfg(feature = "addon-provisioning")]
+        addons.push(Arc::new(super::provisioning::ProvisioningAddon::new()));
+
         // Queue Addon
         addons.push(Arc::new(super::queue::QueueAddon::new()));
 
