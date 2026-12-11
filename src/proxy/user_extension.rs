@@ -91,6 +91,18 @@ impl UserBackend for ExtensionUserBackend {
         realm.is_empty()
     }
 
+    fn invalidate(&self, username: &str) {
+        let mut cache = self.cache.lock().unwrap();
+        let stale: Vec<_> = cache
+            .iter()
+            .filter(|((user, _), _)| user == username)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            cache.pop(&key);
+        }
+    }
+
     async fn get_user(
         &self,
         username: &str,

@@ -324,6 +324,48 @@ passthrough_failure = true
 sip_flow_max_items = 1000
 ```
 
+### Feature Codes & Feature-Key Sync (`[proxy.feature_codes]`)
+Users switch Do-Not-Disturb and call forwarding from the phone, either by
+dialing a feature code or with the phone's own DND / forward keys.
+
+```toml
+[proxy.feature_codes]
+enabled = true          # accept the codes below (default false)
+key_sync = true         # accept SUBSCRIBE Event: as-feature-event (default false)
+# Defaults shown; "" disables a single code.
+# dnd_on = "*78"
+# dnd_off = "*79"
+# dnd_toggle = "*76"
+# forward_always_on = "*72"      # *72 1002 or *72*1002
+# forward_always_off = "*73"
+# forward_busy_on = "*90"
+# forward_busy_off = "*91"
+# forward_no_answer_on = "*52"
+# forward_no_answer_off = "*53"
+# allow_external_forwarding = false  # only local extensions as targets
+# confirm_sound = "config/sounds/feature-confirm.wav"
+```
+
+- A code is accepted only from an authenticated local phone and only for
+  the caller's own extension; trunk calls are routed normally. The phone
+  hears a short confirmation tone. An unknown target answers `403`, a code
+  without a target answers `484`.
+- DND is stored on the extension (`do_not_disturb`), so it survives a phone
+  reboot, and is shown as presence `dnd` (BLF). Whether a DND extension
+  still rings is decided by `dnd_action`.
+- The PBX keeps one forwarding per extension: switching on "busy" replaces
+  an "always" forwarding. Off codes only clear the matching kind.
+- Forwarding to external numbers is refused unless
+  `allow_external_forwarding = true`, so a stolen SIP password cannot turn
+  the PBX into a forwarder to premium-rate numbers.
+- **Feature-key sync** (`key_sync`): phones that support BroadSoft-style
+  "Feature Key Synchronization" (Yealink, Polycom, Snom, Grandstream, …)
+  subscribe to `as-feature-event` for their own line. Key presses arrive as
+  `SetDoNotDisturb` / `SetForwarding`, and the PBX pushes the state back
+  (`DoNotDisturbEvent`, `ForwardingEvent`) whenever it changes, also after
+  a feature code or a console edit. Enable the option on the phone (Yealink:
+  *Feature Key Synchronization*), with DND and forwarding set to server mode.
+
 ## In-Dialog Authentication Cache
 
 When enabled, successfully authenticated dialogs are cached along with their source address. Subsequent in-dialog requests (e.g., re-INVITE, BYE) from the same source address within the TTL window skip re-authentication, reducing latency and load.
