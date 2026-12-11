@@ -423,6 +423,8 @@ pub struct PresenceManager {
     business_status_provider: Arc<RwLock<Option<Arc<dyn BusinessStatusProvider>>>>,
     /// Addon hooks receiving the raw PUBLISH body. See [`PresencePublishHook`].
     publish_hooks: Arc<RwLock<Vec<Arc<dyn PresencePublishHook>>>>,
+    /// Feature-key sync (`as-feature-event`) subscriptions.
+    feature_events: crate::proxy::as_feature_event::FeatureEventHub,
 }
 
 impl PresenceManager {
@@ -441,6 +443,33 @@ impl PresenceManager {
             last_notified: Arc::new(RwLock::new(None)),
             business_status_provider: Arc::new(RwLock::new(None)),
             publish_hooks: Arc::new(RwLock::new(Vec::new())),
+            feature_events: Default::default(),
+        }
+    }
+
+    /// Feature-key sync subscriptions (`as-feature-event`).
+    pub fn feature_events(&self) -> &crate::proxy::as_feature_event::FeatureEventHub {
+        &self.feature_events
+    }
+
+    /// The persistent Do-Not-Disturb flag of an extension (feature codes,
+    /// feature-key sync). `false` without a database or for non-extensions.
+    async fn extension_dnd(&self, user: &str) -> bool {
+        use crate::models::extension;
+        use sea_orm::{ColumnTrait, QueryFilter};
+        let Some(db) = self.database.as_ref() else {
+            return false;
+        };
+        match extension::Entity::find()
+            .filter(extension::Column::Extension.eq(user))
+            .one(db)
+            .await
+        {
+            Ok(model) => model.is_some_and(|m| m.do_not_disturb),
+            Err(error) => {
+                debug!(%error, user, "extension DND lookup failed");
+                false
+            }
         }
     }
 
@@ -1135,7 +1164,14 @@ impl PresenceManager {
                             // flipped a soft-phone's 小休 to 空闲 (e2e S18 C6).
                             let business = self.business_status(&user).await;
                             recovered = business.clone();
-                            register_recovery_status(business.as_ref())
+                            match register_recovery_status(business.as_ref()) {
+                                // DND switched on from the phone survives a
+                                // reboot: the flag lives on the extension.
+                                PresenceStatus::Idle if self.extension_dnd(&user).await => {
+                                    PresenceStatus::Dnd
+                                }
+                                status => status,
+                            }
                         }
                         None => return pruned,
                     };
@@ -1364,6 +1400,24 @@ impl ProxyModule for PresenceModule {
             }
         });
 
+        // Spawn feature-key sync dispatch (as-feature-event): pushes the
+        // DND / forwarding state of an extension to its subscribed phones.
+        let (feature_tx, mut feature_rx) = tokio::sync::mpsc::channel::<String>(256);
+        self.manager.feature_events().set_notify_tx(feature_tx);
+        let feature_module = self.clone();
+        let cancel_feature = cancel.clone();
+        crate::utils::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_feature.cancelled() => break,
+                    user = feature_rx.recv() => {
+                        let Some(user) = user else { break };
+                        feature_module.push_feature_state(&user).await;
+                    }
+                }
+            }
+        });
+
         // Spawn listener for locator events
         let manager = self.manager.clone();
         let dialog_layer = self.server.dialog_layer.clone();
@@ -1410,6 +1464,7 @@ impl ProxyModule for PresenceModule {
                 .clamped_presence_sweep_secs() as u64,
         );
         let cancel_cleanup = cancel.clone();
+        let cleanup_dialogs = self.server.dialog_layer.clone();
         crate::utils::spawn(async move {
             let mut interval = tokio::time::interval(ttl_interval);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1419,6 +1474,9 @@ impl ProxyModule for PresenceModule {
                     _ = interval.tick() => {
                         manager_cleanup.cleanup_expired();
                         manager_cleanup.cleanup_expired_mwi();
+                        for id in manager_cleanup.feature_events().cleanup_expired() {
+                            cleanup_dialogs.remove_dialog(&id);
+                        }
                         manager_ttl
                             .expire_stale_publishes_via_hub(
                                 ttl_hub.as_deref(),
@@ -1439,6 +1497,7 @@ impl ProxyModule for PresenceModule {
         // select! arms firing.
         self.manager.clear_notify_tx();
         self.manager.clear_mwi_tx();
+        self.manager.feature_events().clear_notify_tx();
         Ok(())
     }
 
@@ -1466,6 +1525,8 @@ impl ProxyModule for PresenceModule {
 
                 if event_val.starts_with("message-summary") {
                     self.handle_mwi_subscribe(tx, &cookie).await?;
+                } else if event_val.starts_with(crate::proxy::as_feature_event::EVENT) {
+                    self.handle_feature_subscribe(tx, &cookie).await?;
                 } else {
                     self.handle_subscribe(tx, &cookie).await?;
                 }
@@ -1500,6 +1561,9 @@ impl PresenceModule {
                 } else {
                     manager.remove_subscriber_by_dialog(id);
                 }
+                // Feature-key subscriptions share the presence guard; the
+                // dialog id is unique, so this is a no-op for the others.
+                manager.feature_events().remove_by_dialog(id);
                 dialog_layer.remove_dialog(id);
             };
             loop {
@@ -2007,6 +2071,243 @@ impl PresenceModule {
                 self.manager.remove_subscriber_by_dialog(&sub.dialog_id);
                 self.server.dialog_layer.remove_dialog(&sub.dialog_id);
                 Err(anyhow!("presence NOTIFY timed out"))
+            }
+        }
+    }
+
+    // ── Feature-key sync (as-feature-event) ───────────────────────────────────
+
+    /// Handle a SUBSCRIBE for `Event: as-feature-event`.
+    ///
+    /// Only the authenticated owner may subscribe to (and change) its own
+    /// line. A body with `SetDoNotDisturb` / `SetForwarding` is applied
+    /// before the state is NOTIFYed back.
+    async fn handle_feature_subscribe(
+        &self,
+        tx: &mut Transaction,
+        cookie: &TransactionCookie,
+    ) -> Result<()> {
+        use crate::proxy::as_feature_event::{self as afe, FeatureSubscriber};
+        let config = self.server.proxy_config.load();
+        if !config.feature_codes.key_sync {
+            tx.reply_with(
+                rsipstack::sip::StatusCode::BadEvent,
+                vec![rsipstack::sip::Header::Other(
+                    "Allow-Events".into(),
+                    "presence, message-summary".into(),
+                )],
+                None,
+            )
+            .await
+            .ok();
+            return Ok(());
+        }
+        let to = tx.original.to_header()?.typed()?;
+        let line = to.uri.user().unwrap_or_default().to_string();
+        let caller = cookie.get_user().map(|u| u.username.clone());
+        if line.is_empty() || caller.as_deref() != Some(line.as_str()) {
+            info!(line, caller = ?caller, "as-feature-event: refused, not the line owner");
+            tx.reply(rsipstack::sip::StatusCode::Forbidden).await.ok();
+            return Ok(());
+        }
+        match crate::proxy::feature_codes::load_state(&self.server, &line).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                tx.reply(rsipstack::sip::StatusCode::NotFound).await.ok();
+                return Ok(());
+            }
+            Err(e) => {
+                warn!(error = %e, line, "as-feature-event: state lookup failed");
+                tx.reply(rsipstack::sip::StatusCode::ServerInternalError)
+                    .await
+                    .ok();
+                return Ok(());
+            }
+        }
+
+        let max_expires = config.clamped_max_subscription_expires();
+        let expires = tx
+            .original
+            .expires_header()
+            .and_then(|h| h.value().parse::<u32>().ok())
+            .unwrap_or(3600)
+            .min(max_expires);
+        let request = std::str::from_utf8(tx.original.body())
+            .ok()
+            .and_then(afe::parse_request);
+
+        let (state_tx, state_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dialog = self
+            .server
+            .dialog_layer
+            .get_or_create_server_subscription(tx, state_tx, None, None)
+            .map_err(|e| anyhow!("{:?}", e))?;
+        let dialog_id = dialog.id().clone();
+        let expires_header = || rsipstack::sip::Header::Expires(expires.into());
+        if matches!(dialog.state(), DialogState::Calling(_)) {
+            if let Err(e) = dialog.accept(Some(vec![expires_header()]), None) {
+                warn!(error = %e, "Failed to accept as-feature-event SUBSCRIBE; falling back to tx.reply");
+                tx.reply_with(rsipstack::sip::StatusCode::OK, vec![expires_header()], None)
+                    .await
+                    .ok();
+            } else {
+                tx.receive().await;
+            }
+            self.spawn_subscription_guard(
+                state_rx,
+                dialog_id.clone(),
+                false,
+                dialog.cancel_token().clone(),
+            );
+        } else {
+            tx.reply_with(rsipstack::sip::StatusCode::OK, vec![expires_header()], None)
+                .await
+                .ok();
+        }
+
+        if expires == 0 {
+            self.manager.feature_events().remove_by_dialog(&dialog_id);
+            self.server.dialog_layer.remove_dialog(&dialog_id);
+            return Ok(());
+        }
+        self.manager.feature_events().add(
+            &line,
+            FeatureSubscriber {
+                dialog_id: dialog_id.clone(),
+                expires: std::time::Instant::now()
+                    + std::time::Duration::from_secs(expires as u64),
+            },
+        );
+
+        let module = self.clone();
+        let feature_cfg = config.feature_codes.clone();
+        crate::utils::spawn(async move {
+            if let Some(request) = request {
+                module.apply_feature_request(&line, &feature_cfg, request).await;
+            }
+            // Changes already pushed to every subscriber; a plain (re)SUBSCRIBE
+            // gets the state on its own dialog.
+            if let Some(sub) = module
+                .manager
+                .feature_events()
+                .subscribers(&line)
+                .into_iter()
+                .find(|s| s.dialog_id == dialog_id)
+            {
+                module.send_feature_notifies(&line, &sub).await;
+            }
+        });
+        Ok(())
+    }
+
+    async fn apply_feature_request(
+        &self,
+        line: &str,
+        cfg: &crate::config::FeatureCodesConfig,
+        request: crate::proxy::as_feature_event::SetRequest,
+    ) {
+        use crate::proxy::as_feature_event::{SECS_PER_RING, SetRequest};
+        use crate::proxy::feature_codes as fc;
+        let result = match request {
+            SetRequest::Dnd(on) => fc::set_dnd(&self.server, line, Some(on)).await,
+            SetRequest::Forward {
+                kind,
+                on,
+                target,
+                ring_count,
+            } => {
+                let target = if on { target.as_deref() } else { None };
+                if on && target.is_none() {
+                    return;
+                }
+                let result = fc::set_forward(&self.server, cfg, line, kind, target).await;
+                if let (Some(rings), fc::ForwardKind::NoAnswer, true) = (ring_count, kind, on) {
+                    let secs = (rings as i32).clamp(1, 20) * SECS_PER_RING;
+                    if let Err(e) = fc::set_no_answer_timeout(&self.server, line, secs).await {
+                        warn!(error = %e, line, "as-feature-event: ring count not stored");
+                    }
+                }
+                result
+            }
+        };
+        match result {
+            Ok(Ok(_)) => info!(line, "as-feature-event: feature changed from the phone"),
+            Ok(Err(refusal)) => {
+                info!(line, ?refusal, "as-feature-event: change refused");
+                // Resend the unchanged state so the phone key falls back.
+                self.manager.feature_events().notify_changed(line);
+            }
+            Err(e) => warn!(error = %e, line, "as-feature-event: change failed"),
+        }
+    }
+
+    /// Push the current DND / forwarding state of `line` to all its phones.
+    async fn push_feature_state(&self, line: &str) {
+        for sub in self.manager.feature_events().subscribers(line) {
+            self.send_feature_notifies(line, &sub).await;
+        }
+    }
+
+    /// NOTIFY one subscriber with the whole state (DND + three forwardings).
+    async fn send_feature_notifies(
+        &self,
+        line: &str,
+        sub: &crate::proxy::as_feature_event::FeatureSubscriber,
+    ) {
+        use crate::proxy::as_feature_event as afe;
+        let state = match crate::proxy::feature_codes::load_state(&self.server, line).await {
+            Ok(Some(state)) => state,
+            Ok(None) => return,
+            Err(e) => {
+                warn!(error = %e, line, "as-feature-event: state lookup failed");
+                return;
+            }
+        };
+        let Some(dialog) = self
+            .server
+            .dialog_layer
+            .get_dialog(&sub.dialog_id)
+            .filter(|d| !d.state().is_terminated())
+        else {
+            self.manager.feature_events().remove_by_dialog(&sub.dialog_id);
+            self.server.dialog_layer.remove_dialog(&sub.dialog_id);
+            return;
+        };
+        let expires_left = sub
+            .expires
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs();
+        for body in afe::render_all(line, &state) {
+            let headers = vec![
+                rsipstack::sip::Header::Event(rsipstack::sip::headers::Event::new(afe::EVENT)),
+                rsipstack::sip::Header::SubscriptionState(
+                    rsipstack::sip::headers::SubscriptionState::new(format!(
+                        "active;expires={expires_left}"
+                    )),
+                ),
+                rsipstack::sip::Header::ContentType(rsipstack::sip::headers::ContentType::from(
+                    afe::CONTENT_TYPE,
+                )),
+            ];
+            let sent = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                dialog.request(
+                    rsipstack::sip::Method::Notify,
+                    Some(headers),
+                    Some(body.into_bytes()),
+                ),
+            )
+            .await;
+            let ends = match &sent {
+                Ok(Ok(Some(response))) => afe::response_ends_subscription(&response.status_code),
+                Ok(Ok(None)) => false,
+                Ok(Err(_)) | Err(_) => true,
+            };
+            if ends {
+                debug!(dialog_id = %sub.dialog_id, "as-feature-event NOTIFY failed; subscription pruned");
+                self.manager.feature_events().remove_by_dialog(&sub.dialog_id);
+                self.server.dialog_layer.remove_dialog(&sub.dialog_id);
+                return;
             }
         }
     }

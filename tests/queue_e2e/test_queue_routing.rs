@@ -92,6 +92,7 @@ async fn test_call_queue_routing_e2e() -> Result<()> {
         create_queue_proxy_config(portpicker::pick_unused_port().unwrap_or(15060)),
         E2eTestServerInject {
             bans: None,
+            database: None,
             queue_enricher: None,
             rtp_config: None,
             users: vec![

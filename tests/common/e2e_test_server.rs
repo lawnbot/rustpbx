@@ -49,6 +49,9 @@ pub struct E2eTestServerInject {
     /// RTP/media settings installed via `with_rtp_config` (e.g. to opt in to
     /// `inband_dtmf`, which defaults to `off`). `None` keeps the server default.
     pub rtp_config: Option<rustpbx::config::RtpConfig>,
+    /// Database installed via `with_database_connection` (extension table
+    /// for feature codes and similar).
+    pub database: Option<sea_orm::DatabaseConnection>,
 }
 
 
@@ -63,6 +66,7 @@ impl Default for E2eTestServerInject {
             bans: None,
             register_acl: false,
             rtp_config: None,
+            database: None,
         }
     }
 }
@@ -342,6 +346,9 @@ impl E2eTestServer {
         }
         if let Some(rtp_config) = &inject.rtp_config {
             builder = builder.with_rtp_config(rtp_config.clone());
+        }
+        if let Some(db) = &inject.database {
+            builder = builder.with_database_connection(db.clone());
         }
         Ok((builder, cdr_capture, cancel_token))
     }

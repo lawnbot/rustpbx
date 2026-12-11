@@ -313,6 +313,13 @@ routes_files = ["config/routes/*.toml"]
 trunks_files = ["config/trunks/*.toml"]
 addons = ["acme", "wholesale"]
 
+# Feature codes (DND / call forwarding from the phone) and feature-key sync
+# (SUBSCRIBE as-feature-event). See docs/config/02-proxy-core.md.
+# [proxy.feature_codes]
+# enabled = true          # *78/*79 DND, *72<nr>/*73 forward, *90/*91 busy, *52/*53 no answer
+# key_sync = true         # phone DND / forward keys mirror the PBX
+# allow_external_forwarding = false
+
 # Step IVR session recovery when the external provider cannot continue.
 # Match rules use the same from/to/header.* semantics as dialplan routes.
 # First matching rule (priority desc) wins; otherwise `default` is used.

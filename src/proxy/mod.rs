@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub mod acl;
+pub mod as_feature_event;
 pub mod active_call_registry;
 pub mod auth;
 pub mod auth_error_catalog;
@@ -20,6 +21,7 @@ pub mod data;
 pub mod dialog_auth_cache;
 pub mod emergency;
 pub mod error_catalog;
+pub mod feature_codes;
 pub mod locator;
 pub mod locator_db;
 pub mod locator_error_catalog;

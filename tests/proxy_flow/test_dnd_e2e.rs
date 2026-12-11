@@ -4,13 +4,13 @@
 //! 486 Busy Here without ringing the phone; with the default `ignore` the
 //! phone rings as usual.
 
+use crate::common::wait::wait_for_value;
 use anyhow::Result;
 use rustpbx::config::{DndAction, MediaProxyMode};
 use rustpbx::proxy::cluster_event::EventSource;
 use rustpbx::proxy::presence::{PresenceState, PresenceStatus};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::sleep;
 
 use crate::common::e2e_test_server::{E2eTestServer, E2eTestServerInject};
 use crate::common::rtp_utils::RtpReceiver;
@@ -47,7 +47,6 @@ async fn dnd_busy_rejects_without_ringing() -> Result<()> {
     let server = server_with(DndAction::Busy).await?;
     let alice = Arc::new(server.create_ua("alice").await?);
     let bob = server.create_ua("bob").await?;
-    sleep(Duration::from_millis(200)).await;
     set_dnd(&server, "bob").await;
 
     let receiver = RtpReceiver::bind(0).await?;
@@ -75,7 +74,6 @@ async fn dnd_ignore_still_rings() -> Result<()> {
     let server = server_with(DndAction::Ignore).await?;
     let alice = Arc::new(server.create_ua("alice").await?);
     let bob = server.create_ua("bob").await?;
-    sleep(Duration::from_millis(200)).await;
     set_dnd(&server, "bob").await;
 
     let receiver = RtpReceiver::bind(0).await?;
@@ -85,21 +83,22 @@ async fn dnd_ignore_still_rings() -> Result<()> {
         async move { alice.make_call("bob", Some(sdp)).await }
     });
 
-    let mut rang = false;
-    for _ in 0..50 {
-        for event in bob.process_dialog_events().await? {
-            if let TestUaEvent::IncomingCall(id, _) = event {
-                rang = true;
-                bob.reject_call_with_reason(&id, Some(603), Some("Decline".to_string()))
-                    .await?;
-            }
-        }
-        if rang {
-            break;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    assert!(rang, "with dnd_action = ignore the phone rings despite DND");
+    let bob_ref = &bob;
+    let incoming = wait_for_value(Duration::from_secs(5), || async move {
+        bob_ref
+            .process_dialog_events()
+            .await
+            .ok()?
+            .into_iter()
+            .find_map(|event| match event {
+                TestUaEvent::IncomingCall(id, _) => Some(id),
+                _ => None,
+            })
+    })
+    .await
+    .expect("with dnd_action = ignore the phone rings despite DND");
+    bob.reject_call_with_reason(&incoming, Some(603), Some("Decline".to_string()))
+        .await?;
     let _ = caller.await;
 
     server.stop();

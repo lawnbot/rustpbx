@@ -2190,6 +2190,7 @@ impl CallModule {
         tx.send_trying().await.ok();
 
         if self.handle_conference_invite(tx, cookie.clone()).await? { return Ok(()); }
+        if self.handle_feature_code_invite(tx, cookie.clone()).await? { return Ok(()); }
 
         // Check for incoming INVITE with Replaces header (seat replacement scenario)
         if let Some((replaces_call_id, replaces_to_tag, replaces_from_tag)) =
@@ -2812,6 +2813,72 @@ impl CallModule {
     }
 
     /// Conference factory and room routing precede ordinary extension routing.
+    /// DND / call-forwarding feature codes dialed by a local phone (see
+    /// [`crate::proxy::feature_codes`]). Applies the change and answers with a
+    /// short confirmation; returns `false` when the INVITE is no feature code.
+    async fn handle_feature_code_invite(&self, tx: &mut Transaction, cookie: TransactionCookie) -> Result<bool> {
+        use crate::proxy::feature_codes::{self as fc, FeatureRequest, Refusal};
+        use rsipstack::sip::StatusCode;
+        let cfg = self.inner.server.proxy_config.load().feature_codes.clone();
+        if !cfg.enabled {
+            return Ok(false);
+        }
+        let Some(dialed) = tx.original.uri.user().map(fc::decode_dialed) else {
+            return Ok(false);
+        };
+        let Some(request) = fc::parse(&cfg, &dialed) else {
+            return Ok(false);
+        };
+        // Only local phones switch their own features; a trunk caller dialing
+        // `*72…` is routed like any other number.
+        if cookie.get_extension::<TrunkContext>().is_some() {
+            return Ok(false);
+        }
+        let Some(user) = cookie.get_user().map(|u| u.username.clone()) else {
+            return Ok(false);
+        };
+        let server = &self.inner.server;
+        let result = match &request {
+            FeatureRequest::Incomplete => {
+                tx.reply(StatusCode::AddressIncomplete).await.ok();
+                return Ok(true);
+            }
+            FeatureRequest::Dnd(on) => fc::set_dnd(server, &user, *on).await,
+            FeatureRequest::ForwardOn(kind, target) => {
+                fc::set_forward(server, &cfg, &user, *kind, Some(target)).await
+            }
+            FeatureRequest::ForwardOff(kind) => fc::set_forward(server, &cfg, &user, *kind, None).await,
+        };
+        match result {
+            Ok(Ok(state)) => info!(user, ?request, dnd = state.dnd, forward = ?state.forward, "Feature code applied"),
+            Ok(Err(Refusal::NotAnExtension)) => {
+                info!(user, ?request, "Feature code refused: caller is no extension");
+                tx.reply(StatusCode::NotFound).await.ok();
+                return Ok(true);
+            }
+            Ok(Err(Refusal::TargetNotAllowed)) => {
+                info!(user, ?request, "Feature code refused: forwarding target not allowed");
+                tx.reply(StatusCode::Forbidden).await.ok();
+                return Ok(true);
+            }
+            Err(e) => {
+                warn!(user, ?request, error = %e, "Feature code failed");
+                tx.reply(StatusCode::ServerInternalError).await.ok();
+                return Ok(true);
+            }
+        }
+        let session_id = tx.original.call_id_header()?.value().to_string();
+        let mut dialplan = Dialplan::new(session_id, tx.original.clone(), DialDirection::Inbound);
+        dialplan.media.proxy_mode = crate::config::MediaProxyMode::All;
+        dialplan.flow = DialplanFlow::Application {
+            app_name: "feature_confirm".into(),
+            app_params: Some(serde_json::json!({ "sound": cfg.confirm_sound })),
+            auto_answer: true,
+        };
+        self.build_and_serve_dialplan(tx, cookie, dialplan).await?;
+        Ok(true)
+    }
+
     async fn handle_conference_invite(&self, tx: &mut Transaction, cookie: TransactionCookie) -> Result<bool> {
         let Some(factory) = self.inner.server.proxy_config.load().conference_factory_uri.clone() else { return Ok(false) };
         let factory = rsipstack::sip::Uri::try_from(factory.as_str())?;

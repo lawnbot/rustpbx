@@ -318,6 +318,33 @@ passthrough_failure = true
 sip_flow_max_items = 1000
 ```
 
+### 功能码与功能键同步（`[proxy.feature_codes]`）
+用户可以在话机上拨打功能码，或使用话机自带的免打扰 / 呼叫转移按键，切换免打扰（DND）和呼叫转移。
+
+```toml
+[proxy.feature_codes]
+enabled = true          # 启用以下功能码（默认 false）
+key_sync = true         # 接受 SUBSCRIBE Event: as-feature-event（默认 false）
+# 以下为默认值；设为 "" 可禁用单个功能码。
+# dnd_on = "*78"
+# dnd_off = "*79"
+# dnd_toggle = "*76"
+# forward_always_on = "*72"      # *72 1002 或 *72*1002
+# forward_always_off = "*73"
+# forward_busy_on = "*90"
+# forward_busy_off = "*91"
+# forward_no_answer_on = "*52"
+# forward_no_answer_off = "*53"
+# allow_external_forwarding = false  # 仅允许转移到本地分机
+# confirm_sound = "config/sounds/feature-confirm.wav"
+```
+
+- 功能码仅接受来自已认证本地话机的请求，且只作用于主叫自己的分机；中继来电按普通号码路由。话机会听到简短的确认音。目标不允许时返回 `403`，缺少目标时返回 `484`。
+- DND 保存在分机上（`do_not_disturb`），话机重启后依然有效，并以 presence `dnd` 显示（BLF）。处于 DND 的分机是否仍然振铃由 `dnd_action` 决定。
+- 每个分机同时只保留一种呼叫转移：开启"遇忙转移"会替换"无条件转移"。关闭功能码只清除对应类型。
+- 除非设置 `allow_external_forwarding = true`，否则拒绝转移到外部号码，避免被盗 SIP 密码把 PBX 变成转移到高价号码的工具。
+- **功能键同步**（`key_sync`）：支持 BroadSoft 风格"Feature Key Synchronization"的话机（Yealink、Polycom、Snom、Grandstream 等）会为自己的线路订阅 `as-feature-event`。按键操作以 `SetDoNotDisturb` / `SetForwarding` 发送，状态变化时（包括功能码或控制台修改）PBX 会推送 `DoNotDisturbEvent`、`ForwardingEvent`。请在话机上启用该功能（Yealink：*Feature Key Synchronization*），并将 DND 与呼叫转移设为服务器模式。
+
 ## 对话内认证缓存
 
 启用后，成功认证的对话及其来源地址会被缓存。在 TTL 窗口内，同一来源地址发来的后续对话内请求（例如 re-INVITE、BYE）跳过重复认证，以减少延迟和负载。

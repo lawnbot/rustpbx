@@ -419,6 +419,15 @@ impl BuiltinAppFactory {
                     .with_greeting_path(greeting);
                 Some(Box::new(app) as Box<dyn crate::call::app::CallApp>)
             }
+            "feature_confirm" => {
+                let sound = params
+                    .as_ref()
+                    .and_then(|p| p.get("sound"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                Some(Box::new(crate::call::app::feature_confirm::FeatureConfirmApp::new(sound))
+                    as Box<dyn crate::call::app::CallApp>)
+            }
             "conference" => {
                 let conf_id = params
                     .as_ref()?

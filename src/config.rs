@@ -1537,6 +1537,60 @@ pub enum DndAction {
     Busy,
 }
 
+/// Feature codes for DND and call forwarding, dialed on the phone.
+///
+/// Defaults follow the common `*`-codes (no `#`: many phones treat `#` as
+/// the send key). A forwarding code takes the target right after it, with an
+/// optional `*` separator: `*72 1002`, `*72*1002`. Codes are matched only for
+/// authenticated local callers, never for trunk calls.
+#[derive(Debug, Deserialize, Clone, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FeatureCodesConfig {
+    /// Accept the feature codes below.
+    pub enabled: bool,
+    /// Accept `Event: as-feature-event` subscriptions, so the phone's own
+    /// DND / forward keys stay in sync with the PBX (feature-key sync).
+    pub key_sync: bool,
+    pub dnd_on: String,
+    pub dnd_off: String,
+    pub dnd_toggle: String,
+    /// Forward all calls (unconditional) to the dialed target.
+    pub forward_always_on: String,
+    pub forward_always_off: String,
+    /// Forward when busy.
+    pub forward_busy_on: String,
+    pub forward_busy_off: String,
+    /// Forward when not answered.
+    pub forward_no_answer_on: String,
+    pub forward_no_answer_off: String,
+    /// Allow forwarding targets that are not local extensions (external
+    /// numbers). Off by default: a stolen SIP password must not turn the PBX
+    /// into a forwarder to premium-rate numbers.
+    pub allow_external_forwarding: bool,
+    /// Audio played to confirm a change (`""` = short silence, then hang up).
+    pub confirm_sound: String,
+}
+
+impl Default for FeatureCodesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            key_sync: false,
+            dnd_on: "*78".to_string(),
+            dnd_off: "*79".to_string(),
+            dnd_toggle: "*76".to_string(),
+            forward_always_on: "*72".to_string(),
+            forward_always_off: "*73".to_string(),
+            forward_busy_on: "*90".to_string(),
+            forward_busy_off: "*91".to_string(),
+            forward_no_answer_on: "*52".to_string(),
+            forward_no_answer_off: "*53".to_string(),
+            allow_external_forwarding: false,
+            confirm_sound: "config/sounds/feature-confirm.wav".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(PartialEq, Default)]
@@ -2217,6 +2271,10 @@ pub struct ProxyConfig {
     /// regardless.
     #[serde(default)]
     pub dnd_action: DndAction,
+    /// Feature codes dialed on the phone to switch DND and call forwarding
+    /// (`[proxy.feature_codes]`). Off unless `enabled = true`.
+    #[serde(default)]
+    pub feature_codes: FeatureCodesConfig,
     /// Execute inbound blind REFERs (no Replaces) inside the original session
     /// by swapping the B leg (`CallCommand::Transfer` → blind-transfer B2BUA)
     /// instead of originating a new session. One logical call therefore stays
@@ -3149,6 +3207,7 @@ impl Default for ProxyConfig {
             dialog_auth_cache: default_dialog_auth_cache(),
             blind_transfer_use_refer: false,
             dnd_action: DndAction::Ignore,
+            feature_codes: FeatureCodesConfig::default(),
             inbound_refer_in_session: true,
             diversion_headers: false,
             history_info: false,

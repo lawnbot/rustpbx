@@ -44,6 +44,7 @@ impl MigratorTrait for Migrator {
             Box::new(super::m20261026_000001_extension_voicemail_default_off::Migration),
             Box::new(super::add_sip_trunk_register_username::Migration),
             Box::new(super::call_record_created_at_index::Migration),
+            Box::new(super::m20261211_000001_extension_do_not_disturb::Migration),
             // The queue addon migration is registered in the addon's own migrator.
         ]
     }
