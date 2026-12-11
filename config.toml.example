@@ -949,3 +949,14 @@ subdirs = "daily"  # "none" | "daily" | "hourly"
 # url = "ws://127.0.0.1:9100"
 # protocol = "pcm"
 # sample_rate = 8000
+
+# Desk-phone provisioning (add "provisioning" to [proxy].addons). Phones are
+# assigned by MAC in the console; see docs/config/07-addons-admin-storage.md.
+# [addons.provisioning]
+# allowed_ips = ["192.168.10.0/24"]   # required, LAN only
+# setup_window_mins = 30
+# phonebook_url = "http://pbx.example.lan:8080/phonebook/{vendor}.xml"
+# feature_key_sync = false
+# time_zone = "+1"
+# time_zone_name = "Germany(Berlin)"
+# language = "German"

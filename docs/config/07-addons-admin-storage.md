@@ -90,6 +90,93 @@ archive_time = "03:00:00"
 retention_days = 90
 ```
 
+## Provisioning Addon
+
+Zero-touch configuration of desk phones: SIP accounts, BLF keys, remote
+phonebook and feature-key sync. Phones are assigned by MAC address in the
+console (**Provisioning**) and fetch `<path>/<vendor>/<file>`; point DHCP
+option 66 (or the phone's auto-provisioning URL) at
+`http://<pbx>:<http-port>/provision/<vendor>/`.
+
+| Vendor | Status | Lines | Files |
+|--------|--------|-------|-------|
+| Yealink (desk phones, AX83H Wi-Fi handset) | tested | 16 | `<mac>.boot`, `<mac>.cfg`, `y0000000000xx.cfg` |
+| Snom | untested | 12 | `<mac>.xml`, `snom<model>.htm` |
+| Grandstream | untested | 2 | `cfg<mac>.xml`, `cfg<mac>` |
+| Fanvil | untested | 1 | `<mac>.cfg`, `f0<model>.cfg` |
+
+Yealink phones find the URL through PnP, DHCP (custom option, then option
+66, then 43) or the static setting in the phone (web UI: *Auto Provision →
+Server URL*). Newer firmware (e.g. AX83H) asks for `<mac>.boot` first; the
+addon answers it for assigned devices with an include of `<mac>.cfg`.
+
+Untested vendors follow the vendors' documentation; check the keys against
+the admin guide of your model, or supply your own template.
+
+```toml
+[proxy]
+addons = ["provisioning"]
+
+[addons.provisioning]
+# Required: only these networks may fetch configurations (LAN only).
+# An empty list refuses every request.
+allowed_ips = ["192.168.10.0/24"]
+# path = "/provision"
+# require_tls = false
+# Minutes a device may fetch its first configuration without a password.
+# setup_window_mins = 30
+# SIP server/port written into the phone (default: the host the phone used
+# to reach the provisioning URL, and [proxy] udp_port).
+# sip_server = "pbx.example.lan"
+# sip_port = 5060
+# transport = "udp"            # udp | tcp | tls
+# Remote phonebook (see the phonebook addon); the phone authenticates with
+# the SIP credentials of its first line. {vendor} is replaced.
+# phonebook_url = "http://pbx.example.lan:8080/phonebook/{vendor}.xml"
+# phonebook_name = "Phonebook"
+# Feature-key sync for DND / forwarding keys ([proxy.feature_codes]).
+# feature_key_sync = false
+# time_zone = "+1"
+# time_zone_name = "Germany(Berlin)"
+# ntp_server = "pool.ntp.org"
+# language = "German"
+# BLF keys without a per-device list: colleagues of the first line's
+# departments, at most blf_max.
+# blf_auto_department = true
+# blf_max = 10
+# Template overrides: <template_dir>/<vendor>.j2 (minijinja) replaces the
+# built-in format; it receives lines, blf, phonebook, sip_host, ...
+# template_dir = "config/provisioning"
+# Phones re-fetch every N minutes, so console changes arrive without a
+# reboot (unchanged files are skipped by the phone). 0 = power-on only.
+# resync_interval_mins = 1440
+# Yealink static.auto_provision.custom.protect: true keeps settings changed
+# on the phone over provisioned ones; false lets the PBX win. Unset: the
+# phone's default.
+# protect_local_settings = false
+```
+
+The `<mac>.boot` file sets `overwrite_mode = 1`: a key or setting removed
+in the console (e.g. a BLF key) returns to the factory default on the phone.
+
+### Security
+
+The configuration contains SIP passwords:
+
+* Only clients inside `allowed_ips` are served; only assigned MACs get a
+  configuration (others: 404).
+* Adding a device or **Allow setup** opens a setup window
+  (`setup_window_mins`). In it, the phone may fetch once without
+  credentials; that delivery writes a random per-device provisioning
+  password into the phone (`static.auto_provision.server.*` on Yealink).
+  Every later fetch must authenticate with it (HTTP Basic, user = MAC),
+  and the first such fetch closes the window.
+* Missed the window, or the phone was reset? Click **Allow setup** again:
+  it clears the device password, so the phone can set up afresh.
+* Wrong passwords count towards `[security.bans]`; banned sources are
+  refused. Fetches are logged (time, IP, User-Agent shown in the console).
+* Use `require_tls = true` when phones fetch over HTTPS.
+
 ## Wholesale Addon
 Enable the addon in the proxy configuration.
 
