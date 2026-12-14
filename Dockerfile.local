@@ -18,6 +18,9 @@ RUN npm run build
 FROM rust:1-trixie AS rust-build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake pkg-config \
     && rm -rf /var/lib/apt/lists/*
+# build.rs takes the commit from git when git runs, even if it fails (a worktree's
+# .git points outside the build). Without git it reads the variables below.
+RUN rm -f /usr/bin/git
 WORKDIR /build/rustpbx
 COPY . .
 # Shown as the version in the console; .git is not usable inside the build.
