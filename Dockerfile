@@ -48,12 +48,14 @@ COPY ./src/addons/transcript/static /app/static/transcript
 COPY ./src/addons/queue/static /app/static/queue
 COPY ./src/addons/acme/templates /app/templates/acme
 COPY ./src/addons/archive/templates /app/templates/archive
+COPY ./src/addons/provisioning/templates /app/templates/provisioning
 COPY ./src/addons/queue/templates /app/templates/queue
 COPY ./src/addons/transcript/templates /app/templates/transcript
 
 # Copy addon locales
 COPY ./src/addons/acme/locales /app/locales/acme
 COPY ./src/addons/archive/locales /app/locales/archive
+COPY ./src/addons/provisioning/locales /app/locales/provisioning
 COPY ./src/addons/queue/locales /app/locales/queue
 COPY ./src/addons/transcript/locales /app/locales/transcript
 
