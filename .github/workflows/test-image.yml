@@ -1,0 +1,84 @@
+# Test image of the test-all branch for linux/amd64. Lives only in this
+# branch; the release image is built by docker-image.yml.
+name: Test image
+
+on:
+  push:
+    branches: ["test-all"]
+
+concurrency:
+  group: test-image
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/lawnbot/rustpbx
+  CARGO_TERM_COLOR: always
+
+jobs:
+  image:
+    if: github.repository == 'lawnbot/rustpbx'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cross-amd64
+
+      - name: Install Cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build binaries
+        run: |
+          cross build --release --target x86_64-unknown-linux-gnu --bin rustpbx --bin sipflow
+          mkdir -p bin/amd64
+          cp target/x86_64-unknown-linux-gnu/release/{rustpbx,sipflow} bin/amd64/
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: rustpbx:check
+          provenance: false
+          sbom: false
+
+      - name: Check that the image starts
+        run: |
+          docker run --rm rustpbx:check --version
+          docker run --rm --entrypoint /bin/sh rustpbx:check -c \
+            'test -d templates/provisioning && test -f locales/provisioning/de.toml && test -f static/css/console.css'
+
+      - name: Log in to the container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:test-all
+            ${{ env.IMAGE }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/lawnbot/rustpbx
+          provenance: false
+          sbom: false
