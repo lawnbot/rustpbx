@@ -349,8 +349,16 @@ impl ProxyModule for AuthModule {
             return Ok(ProxyAction::Abort);
         }
 
+        // Feature-key sync changes the DND / forwarding of the line, so the
+        // phone must prove who it is on every such SUBSCRIBE: no shortcut via
+        // the dialog cache or the source trunk, which take the user from the
+        // From header. While the feature is off, the presence module answers
+        // 489 without a challenge.
+        let feature_sync = super::as_feature_event::is_feature_subscribe(&tx.original)
+            && self.server.proxy_config.load().feature_codes.key_sync;
+
         // Check if this is an in-dialog request and if we can skip authentication
-        if self.is_in_dialog_request(tx) {
+        if self.is_in_dialog_request(tx) && !feature_sync {
             // First, try the dialog auth cache
             if let Some(ref cache) = self.dialog_auth_cache {
                 if let (Some(cache_key), Some(source_addr)) =
@@ -399,6 +407,7 @@ impl ProxyModule for AuthModule {
         if tx.original.method != rsipstack::sip::Method::Invite
             && tx.original.method != rsipstack::sip::Method::Register
             && !presence_result
+            && !feature_sync
         {
             return Ok(ProxyAction::Continue);
         }
@@ -441,12 +450,12 @@ impl ProxyModule for AuthModule {
         }
 
         let is_from_trunk = cookie.get_extension::<TrunkContext>().is_some();
-        if is_from_trunk {
+        if is_from_trunk && !feature_sync {
             cookie.set_user(tx_user.clone());
             return Ok(ProxyAction::Continue);
         }
 
-        if self.is_cluster_peer_source(tx) {
+        if !feature_sync && self.is_cluster_peer_source(tx) {
             let request_host = tx.original.uri().host().to_string();
             if self.server.is_same_realm(&request_host).await {
                 cookie.set_user(tx_user.clone());

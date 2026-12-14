@@ -52,6 +52,8 @@ pub struct E2eTestServerInject {
     /// Database installed via `with_database_connection` (extension table
     /// for feature codes and similar).
     pub database: Option<sea_orm::DatabaseConnection>,
+    /// Register the `presence` module (SUBSCRIBE / PUBLISH) after `auth`.
+    pub register_presence: bool,
 }
 
 
@@ -67,6 +69,7 @@ impl Default for E2eTestServerInject {
             register_acl: false,
             rtp_config: None,
             database: None,
+            register_presence: false,
         }
     }
 }
@@ -255,6 +258,12 @@ impl E2eTestServer {
                 modules.extend(config.modules.clone().unwrap_or_default());
                 config.modules = Some(modules);
             }
+            if inject.register_presence {
+                let mut modules = config.modules.clone().unwrap_or_default();
+                let after_auth = modules.iter().position(|m| m == "auth").map_or(0, |i| i + 1);
+                modules.insert(after_auth, "presence".to_string());
+                config.modules = Some(modules);
+            }
             config.ensure_user = Some(false);
             // Latching: keep the caller's value (ProxyConfig::default() is
             // enabled; constructors that need it off set it explicitly
@@ -265,6 +274,14 @@ impl E2eTestServer {
             let builder = test_helpers::register_standard_modules(builder);
             let builder = if inject.register_acl {
                 builder.register_module("acl", rustpbx::proxy::acl::AclModule::create)
+            } else {
+                builder
+            };
+            let builder = if inject.register_presence {
+                builder.register_module(
+                    "presence",
+                    rustpbx::proxy::presence::PresenceModule::create,
+                )
             } else {
                 builder
             };
