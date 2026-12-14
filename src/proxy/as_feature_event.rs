@@ -117,6 +117,15 @@ impl FeatureEventHub {
     }
 }
 
+/// Whether `request` is a SUBSCRIBE for this event package.
+pub fn is_feature_subscribe(request: &rsipstack::sip::Request) -> bool {
+    request.method == rsipstack::sip::Method::Subscribe
+        && request.headers.iter().any(|h| {
+            matches!(h, rsipstack::sip::Header::Event(event)
+                if event.value().to_ascii_lowercase().starts_with(EVENT))
+        })
+}
+
 /// RFC 6665 §4.2.2: 481 and 408 to a NOTIFY end the subscription.
 pub fn response_ends_subscription(code: &rsipstack::sip::StatusCode) -> bool {
     matches!(

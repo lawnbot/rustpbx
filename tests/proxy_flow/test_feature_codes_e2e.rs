@@ -31,10 +31,12 @@ async fn server() -> Result<(Arc<E2eTestServer>, sea_orm::DatabaseConnection)> {
     cfg.media_proxy = MediaProxyMode::All;
     cfg.feature_codes = FeatureCodesConfig {
         enabled: true,
+        key_sync: true,
         ..Default::default()
     };
     let inject = E2eTestServerInject {
         database: Some(db.clone()),
+        register_presence: true,
         ..Default::default()
     };
     Ok((
@@ -121,6 +123,189 @@ async fn star72_forwards_to_an_extension_but_not_outside() -> Result<()> {
         Some("1002"),
         "a refused code leaves the forwarding unchanged"
     );
+    server.stop();
+    Ok(())
+}
+
+/// A phone's side of `as-feature-event`, as plain SIP over UDP.
+struct FeaturePhone {
+    socket: tokio::net::UdpSocket,
+    server: std::net::SocketAddr,
+    call_id: String,
+    cseq: u32,
+}
+
+impl FeaturePhone {
+    async fn new(server: std::net::SocketAddr) -> Result<Self> {
+        Ok(Self {
+            socket: tokio::net::UdpSocket::bind("127.0.0.1:0").await?,
+            server,
+            call_id: uuid::Uuid::new_v4().simple().to_string(),
+            cseq: 0,
+        })
+    }
+
+    /// SUBSCRIBE as `from` for `line`; returns the status code and the To tag.
+    async fn subscribe(
+        &mut self,
+        from: &str,
+        line: &str,
+        to_tag: Option<&str>,
+        login: Option<(&str, &str)>,
+        body: &str,
+    ) -> Result<(u16, Option<String>)> {
+        use rsipstack::sip::{Method, Uri, headers::auth::Algorithm, services::DigestGenerator};
+        self.cseq += 1;
+        let local = self.socket.local_addr()?;
+        let uri = format!("sip:{line}@{}", self.server.ip());
+        let realm = self.server.ip().to_string();
+        let auth = match login {
+            Some((username, password)) => {
+                let response = DigestGenerator {
+                    username,
+                    password,
+                    algorithm: Algorithm::Md5,
+                    nonce: "n",
+                    method: &Method::Subscribe,
+                    uri: &Uri::try_from(uri.as_str())?,
+                    realm: &realm,
+                    qop: None,
+                }
+                .compute();
+                format!(
+                    "Proxy-Authorization: Digest username=\"{username}\", realm=\"{realm}\", \
+                     nonce=\"n\", uri=\"{uri}\", response=\"{response}\", algorithm=MD5\r\n"
+                )
+            }
+            None => String::new(),
+        };
+        let to_tag = to_tag.map(|t| format!(";tag={t}")).unwrap_or_default();
+        let message = format!(
+            "SUBSCRIBE {uri} SIP/2.0\r\n\
+             Via: SIP/2.0/UDP {local};rport;branch=z9hG4bK{branch}\r\n\
+             Max-Forwards: 70\r\n\
+             From: <sip:{from}@{realm}>;tag=phone\r\n\
+             To: <sip:{line}@{realm}>{to_tag}\r\n\
+             Call-ID: {call_id}\r\n\
+             CSeq: {cseq} SUBSCRIBE\r\n\
+             Contact: <sip:{from}@{local}>\r\n\
+             Event: as-feature-event\r\n\
+             Expires: 300\r\n\
+             {auth}Content-Type: application/x-as-feature-event+xml\r\n\
+             Content-Length: {len}\r\n\r\n{body}",
+            branch = uuid::Uuid::new_v4().simple(),
+            call_id = self.call_id,
+            cseq = self.cseq,
+            len = body.len(),
+        );
+        self.socket.send_to(message.as_bytes(), self.server).await?;
+        let cseq = format!("{} SUBSCRIBE", self.cseq);
+        loop {
+            let text = self.receive().await?;
+            // Skip NOTIFYs (answered in `receive`) and provisional responses.
+            if !text.starts_with("SIP/2.0")
+                || text.starts_with("SIP/2.0 1")
+                || !text.contains(&cseq)
+            {
+                continue;
+            }
+            let status = text[8..11].parse()?;
+            let tag = text
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("to:"))
+                .and_then(|l| l.split_once(";tag="))
+                .map(|(_, t)| t.trim().to_string());
+            return Ok((status, tag));
+        }
+    }
+
+    /// Next datagram; a NOTIFY is answered with 200.
+    async fn receive(&self) -> Result<String> {
+        let mut buf = vec![0u8; 65535];
+        let (n, peer) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.socket.recv_from(&mut buf),
+        )
+        .await??;
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        if text.starts_with("NOTIFY") {
+            let mut ok = String::from("SIP/2.0 200 OK\r\n");
+            for line in text.lines().take_while(|l| !l.is_empty()) {
+                let name = line
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if ["via", "from", "to", "call-id", "cseq"].contains(&name.as_str()) {
+                    ok.push_str(line);
+                    ok.push_str("\r\n");
+                }
+            }
+            ok.push_str("Content-Length: 0\r\n\r\n");
+            self.socket.send_to(ok.as_bytes(), peer).await?;
+        }
+        Ok(text)
+    }
+
+    async fn wait_notify(&self, wanted: &str) -> Result<()> {
+        loop {
+            let text = self.receive().await?;
+            if text.starts_with("NOTIFY") && text.contains(wanted) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+const DND_ON: &str = "<SetDoNotDisturb xmlns=\"http://www.ecma-international.org/standards/ecma-323/csta/ed3\">\
+    <device></device><doNotDisturbOn>true</doNotDisturbOn></SetDoNotDisturb>";
+
+/// The DND key works end to end: the PBX asks for a login, applies the key
+/// press and confirms it with a NOTIFY.
+#[tokio::test]
+async fn dnd_key_needs_a_login_and_switches_dnd() -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
+    let (server, db) = server().await?;
+    let mut phone = FeaturePhone::new(server.proxy_addr).await?;
+
+    let (status, _) = phone
+        .subscribe("alice", "alice", None, None, DND_ON)
+        .await?;
+    assert_eq!(status, 407, "without a login the phone is challenged");
+    assert!(!row(&db, "alice").await.do_not_disturb);
+
+    let login = Some(("alice", "password123"));
+    let (status, _) = phone
+        .subscribe("alice", "alice", None, login, DND_ON)
+        .await?;
+    assert_eq!(status, 200);
+    phone
+        .wait_notify("<doNotDisturbOn>true</doNotDisturbOn>")
+        .await?;
+    assert!(row(&db, "alice").await.do_not_disturb);
+    server.stop();
+    Ok(())
+}
+
+/// A colleague with a valid login cannot press another line's keys, also not
+/// inside a dialog the PBX has already authenticated.
+#[tokio::test]
+async fn dnd_key_of_another_line_is_refused() -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
+    let (server, db) = server().await?;
+    let mut phone = FeaturePhone::new(server.proxy_addr).await?;
+
+    let login = Some(("bob", "password456"));
+    let (status, tag) = phone
+        .subscribe("alice", "alice", None, login, DND_ON)
+        .await?;
+    assert_eq!(status, 403);
+    let tag = tag.unwrap_or_else(|| "x".to_string());
+    let (status, _) = phone
+        .subscribe("alice", "alice", Some(&tag), None, DND_ON)
+        .await?;
+    assert_eq!(status, 407, "the dialog cache must not vouch for the line");
+    assert!(!row(&db, "alice").await.do_not_disturb);
     server.stop();
     Ok(())
 }

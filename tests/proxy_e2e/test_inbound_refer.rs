@@ -439,6 +439,7 @@ async fn test_inbound_refer_to_queue_route() {
             E2eTestServerInject {
             bans: None,
                 database: None,
+                register_presence: false,
                 queue_enricher: None,
                 rtp_config: None,
                 users: vec![
