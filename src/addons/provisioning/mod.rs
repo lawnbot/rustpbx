@@ -68,6 +68,21 @@ pub(crate) struct Ctx {
     networks: Vec<IpNet>,
 }
 
+/// Whether the PBX accepts feature-key sync (`[proxy.feature_codes]
+/// key_sync`). Read through serde so this addon does not depend on the
+/// feature-codes module; a build or config without it counts as off.
+fn pbx_key_sync(proxy: &crate::config::ProxyConfig) -> bool {
+    serde_json::to_value(proxy).is_ok_and(|value| key_sync_in(&value))
+}
+
+/// `feature_codes.key_sync` of a serialized `[proxy]` section.
+pub(crate) fn key_sync_in(proxy: &serde_json::Value) -> bool {
+    proxy
+        .pointer("/feature_codes/key_sync")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 pub(crate) fn load_config(state: &AppState) -> ProvisioningConfig {
     ProvisioningConfig::from_toml(state.addon_config(ADDON_ID)).unwrap_or_else(|e| {
         tracing::error!(error = %e, "invalid [addons.provisioning]; using defaults");
@@ -552,7 +567,7 @@ async fn build_render_data(
         provisioning_user,
         provisioning_password,
         phonebook,
-        feature_key_sync: cfg.feature_key_sync,
+        feature_key_sync: cfg.feature_key_sync.unwrap_or_else(|| pbx_key_sync(&proxy)),
         resync_interval_mins: cfg.resync_interval_mins,
         protect_local_settings: cfg.protect_local_settings,
         blf,

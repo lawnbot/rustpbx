@@ -527,3 +527,38 @@ fn host_header_parsing() {
     h.insert(header::HOST, HeaderValue::from_static("10.0.0.5"));
     assert_eq!(request_host(&h), Some(("10.0.0.5".into(), None)));
 }
+
+#[test]
+fn key_sync_follows_the_pbx_setting() {
+    use super::key_sync_in;
+    assert!(key_sync_in(
+        &serde_json::json!({ "feature_codes": { "enabled": true, "key_sync": true } })
+    ));
+    assert!(!key_sync_in(
+        &serde_json::json!({ "feature_codes": { "key_sync": false } })
+    ));
+    assert!(!key_sync_in(&serde_json::json!({ "udp_port": 5060 })));
+}
+
+#[tokio::test]
+async fn feature_key_sync_can_be_forced_on() {
+    for (section, expected) in [
+        (LAN_ONLY.to_string(), "0"),
+        (format!("{LAN_ONLY}\nfeature_key_sync = true"), "1"),
+    ] {
+        let fx = build(&section, None).await;
+        add_device(
+            &fx.state,
+            vec![fx.alice],
+            Some(chrono::Duration::minutes(30)),
+        )
+        .await;
+        let (status, body) = fetch(&fx.app, DEVICE_URI, LAN, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            value_of(&body, "features.feature_key_sync.enable").as_deref(),
+            Some(expected),
+            "{section}"
+        );
+    }
+}

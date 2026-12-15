@@ -32,8 +32,10 @@ pub struct ProvisioningConfig {
     /// The phone authenticates with the SIP credentials of its first line.
     pub phonebook_url: Option<String>,
     pub phonebook_name: String,
-    /// Enable feature-key synchronization (DND / forwarding keys).
-    pub feature_key_sync: bool,
+    /// Feature-key synchronization of the phones' DND / forwarding keys.
+    /// Default: on when the PBX accepts it (`[proxy.feature_codes]
+    /// key_sync = true`); `false` keeps the keys local to the phone.
+    pub feature_key_sync: Option<bool>,
     /// Yealink `local_time.time_zone`, e.g. `+1`.
     pub time_zone: Option<String>,
     /// Yealink `local_time.time_zone_name`, e.g. `Germany(Berlin)`.
@@ -69,7 +71,7 @@ impl Default for ProvisioningConfig {
             provisioning_url: None,
             phonebook_url: None,
             phonebook_name: "Phonebook".to_string(),
-            feature_key_sync: false,
+            feature_key_sync: None,
             time_zone: None,
             time_zone_name: None,
             ntp_server: None,

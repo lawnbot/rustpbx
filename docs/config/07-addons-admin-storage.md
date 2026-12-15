@@ -134,8 +134,9 @@ allowed_ips = ["192.168.10.0/24"]
 # the SIP credentials of its first line. {vendor} is replaced.
 # phonebook_url = "http://pbx.example.lan:8080/phonebook/{vendor}.xml"
 # phonebook_name = "Phonebook"
-# Feature-key sync for DND / forwarding keys ([proxy.feature_codes]).
-# feature_key_sync = false
+# Feature-key sync for DND / forwarding keys. Default: follows
+# [proxy.feature_codes] key_sync; false keeps the keys local to the phone.
+# feature_key_sync = true
 # time_zone = "+1"
 # time_zone_name = "Germany(Berlin)"
 # ntp_server = "pool.ntp.org"
