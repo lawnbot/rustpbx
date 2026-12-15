@@ -137,6 +137,9 @@ allowed_ips = ["192.168.10.0/24"]
 # Feature-key sync for DND / forwarding keys. Default: follows
 # [proxy.feature_codes] key_sync; false keeps the keys local to the phone.
 # feature_key_sync = true
+# Yealink: pickup code a ringing BLF key dials before the extension.
+# Default: [proxy] pickup_prefix; "" turns BLF pickup off.
+# pickup_code = "**"
 # time_zone = "+1"
 # time_zone_name = "Germany(Berlin)"
 # ntp_server = "pool.ntp.org"

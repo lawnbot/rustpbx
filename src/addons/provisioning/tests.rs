@@ -562,3 +562,16 @@ async fn feature_key_sync_can_be_forced_on() {
         );
     }
 }
+
+#[test]
+fn pickup_code_follows_the_pbx_prefix() {
+    use super::pickup_prefix_in;
+    assert_eq!(
+        pickup_prefix_in(&serde_json::json!({ "pickup_prefix": "**" })).as_deref(),
+        Some("**")
+    );
+    assert_eq!(
+        pickup_prefix_in(&serde_json::json!({ "udp_port": 5060 })),
+        None
+    );
+}

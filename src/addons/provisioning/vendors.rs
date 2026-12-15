@@ -171,6 +171,8 @@ pub struct RenderData {
     pub provisioning_password: Option<String>,
     pub phonebook: Option<PhonebookData>,
     pub feature_key_sync: bool,
+    /// Directed call pickup code for ringing BLF keys (e.g. `**`).
+    pub pickup_code: Option<String>,
     /// Minutes between re-fetches; `0` = power-on only.
     pub resync_interval_mins: u32,
     pub protect_local_settings: Option<bool>,
@@ -270,12 +272,21 @@ fn render_yealink(d: &RenderData) -> String {
         kv("remote_phonebook.data.1.password", &pb.password);
         kv("features.remote_phonebook.enable", "1");
     }
+    if let Some(code) = &d.pickup_code {
+        kv("features.pickup.direct_pickup_enable", "1");
+        kv("features.pickup.direct_pickup_code", code);
+    }
     for (i, key) in d.blf.iter().enumerate() {
         let k = format!("linekey.{}", i + 1 + d.lines.len());
         kv(&format!("{k}.type"), "16");
         kv(&format!("{k}.value"), &key.number);
         kv(&format!("{k}.label"), &key.label);
         kv(&format!("{k}.line"), "1");
+        // Pressed while the watched extension rings, the key dials
+        // `<pickup code><value>` and picks the call up.
+        if let Some(code) = &d.pickup_code {
+            kv(&format!("{k}.extension"), code);
+        }
     }
     if let Some(tz) = &d.time_zone {
         kv("local_time.time_zone", tz);
@@ -488,6 +499,7 @@ mod tests {
                 password: "s3cret&<".into(),
             }),
             feature_key_sync: true,
+            pickup_code: Some("**".into()),
             resync_interval_mins: 1440,
             protect_local_settings: Some(false),
             blf: vec![BlfKey {
@@ -565,6 +577,8 @@ mod tests {
         assert!(cfg.contains("static.auto_provision.custom.protect = 0\n"));
         assert!(cfg.contains("linekey.2.type = 16\n"));
         assert!(cfg.contains("linekey.2.value = 1002\n"));
+        assert!(cfg.contains("linekey.2.extension = **\n"));
+        assert!(cfg.contains("features.pickup.direct_pickup_code = **\n"));
         assert!(cfg.contains("static.auto_provision.server.password = devpass\n"));
         // A newline in a display name cannot inject another key.
         assert!(cfg.contains("account.1.display_name = Maxevil = 1\n"));

@@ -75,6 +75,21 @@ fn pbx_key_sync(proxy: &crate::config::ProxyConfig) -> bool {
     serde_json::to_value(proxy).is_ok_and(|value| key_sync_in(&value))
 }
 
+/// `[proxy] pickup_prefix` (directed call pickup), read the same way.
+fn pbx_pickup_prefix(proxy: &crate::config::ProxyConfig) -> Option<String> {
+    serde_json::to_value(proxy)
+        .ok()
+        .and_then(|value| pickup_prefix_in(&value))
+}
+
+/// `pickup_prefix` of a serialized `[proxy]` section.
+pub(crate) fn pickup_prefix_in(proxy: &serde_json::Value) -> Option<String> {
+    proxy
+        .get("pickup_prefix")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
 /// `feature_codes.key_sync` of a serialized `[proxy]` section.
 pub(crate) fn key_sync_in(proxy: &serde_json::Value) -> bool {
     proxy
@@ -568,6 +583,12 @@ async fn build_render_data(
         provisioning_password,
         phonebook,
         feature_key_sync: cfg.feature_key_sync.unwrap_or_else(|| pbx_key_sync(&proxy)),
+        pickup_code: cfg
+            .pickup_code
+            .clone()
+            .or_else(|| pbx_pickup_prefix(&proxy))
+            .map(|code| code.trim().to_string())
+            .filter(|code| !code.is_empty()),
         resync_interval_mins: cfg.resync_interval_mins,
         protect_local_settings: cfg.protect_local_settings,
         blf,
