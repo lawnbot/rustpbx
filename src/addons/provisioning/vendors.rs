@@ -282,10 +282,11 @@ fn render_yealink(d: &RenderData) -> String {
         kv(&format!("{k}.value"), &key.number);
         kv(&format!("{k}.label"), &key.label);
         kv(&format!("{k}.line"), "1");
-        // Pressed while the watched extension rings, the key dials
-        // `<pickup code><value>` and picks the call up.
+        // Pressed while the watched extension rings, the key dials this
+        // field as is (the T73U does not append the value), so it holds the
+        // whole directed pickup number.
         if let Some(code) = &d.pickup_code {
-            kv(&format!("{k}.extension"), code);
+            kv(&format!("{k}.extension"), &format!("{code}{}", key.number));
         }
     }
     if let Some(tz) = &d.time_zone {
@@ -577,7 +578,7 @@ mod tests {
         assert!(cfg.contains("static.auto_provision.custom.protect = 0\n"));
         assert!(cfg.contains("linekey.2.type = 16\n"));
         assert!(cfg.contains("linekey.2.value = 1002\n"));
-        assert!(cfg.contains("linekey.2.extension = **\n"));
+        assert!(cfg.contains("linekey.2.extension = **1002\n"));
         assert!(cfg.contains("features.pickup.direct_pickup_code = **\n"));
         assert!(cfg.contains("static.auto_provision.server.password = devpass\n"));
         // A newline in a display name cannot inject another key.
