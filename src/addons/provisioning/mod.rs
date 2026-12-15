@@ -503,6 +503,13 @@ async fn build_render_data(
             .map_err(|e| anyhow::anyhow!("user lookup for {} failed: {e}", ext.extension))?
             .and_then(|u| u.password)
             .unwrap_or_default();
+        if password.is_empty() {
+            tracing::warn!(
+                mac = device.mac,
+                extension = ext.extension,
+                "provisioning: extension has no SIP password; any device can register as it and the phonebook refuses it"
+            );
+        }
         lines.push(LineData {
             index: i + 1,
             display_name: ext
