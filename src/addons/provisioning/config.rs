@@ -36,6 +36,10 @@ pub struct ProvisioningConfig {
     /// Default: on when the PBX accepts it (`[proxy.feature_codes]
     /// key_sync = true`); `false` keeps the keys local to the phone.
     pub feature_key_sync: Option<bool>,
+    /// Directed call pickup code the phone dials before the extension of a
+    /// ringing BLF key (Yealink). Default: `[proxy] pickup_prefix`; an empty
+    /// string turns BLF pickup off.
+    pub pickup_code: Option<String>,
     /// Yealink `local_time.time_zone`, e.g. `+1`.
     pub time_zone: Option<String>,
     /// Yealink `local_time.time_zone_name`, e.g. `Germany(Berlin)`.
@@ -72,6 +76,7 @@ impl Default for ProvisioningConfig {
             phonebook_url: None,
             phonebook_name: "Phonebook".to_string(),
             feature_key_sync: None,
+            pickup_code: None,
             time_zone: None,
             time_zone_name: None,
             ntp_server: None,

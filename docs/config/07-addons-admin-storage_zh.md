@@ -174,6 +174,8 @@ allowed_ips = ["192.168.10.0/24"]
 # phonebook_name = "Phonebook"
 # DND / 呼叫转移按键同步。默认跟随 [proxy.feature_codes] key_sync；false 表示按键仅在话机本地生效
 # feature_key_sync = true
+# Yealink：BLF 按键闪烁时按下，拨打代答前缀 + 分机号。默认取 [proxy] pickup_prefix；"" 关闭
+# pickup_code = "**"
 # time_zone = "+1"
 # time_zone_name = "Germany(Berlin)"
 # ntp_server = "pool.ntp.org"
