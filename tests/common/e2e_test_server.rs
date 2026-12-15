@@ -325,6 +325,7 @@ impl E2eTestServer {
 
         let locator = MemoryLocator::new();
         let cancel_token = CancellationToken::new();
+        let emergency = config.emergency.clone();
 
         let mut builder = SipServerBuilder::new(config)
             .with_user_backend(Box::new(user_backend))
@@ -342,6 +343,21 @@ impl E2eTestServer {
         }
         if let Some(rtp_config) = &inject.rtp_config {
             builder = builder.with_rtp_config(rtp_config.clone());
+        }
+        // Registered like in `app.rs` when `[proxy.emergency]` is set.
+        if let Some(emergency) = emergency {
+            use rustpbx::proxy::routing::{inspector_stack, stack};
+            builder = builder.with_dialplan_inspector_entry(
+                inspector_stack::OrderedDialplanInspector::new(
+                    "core.emergency",
+                    stack::RoutingPhase::PreRoute,
+                    stack::default_priority_for_id("core.emergency"),
+                    stack::EvalMode::PreRoute,
+                    Box::new(rustpbx::proxy::emergency::EmergencyInspector::new(Some(
+                        emergency,
+                    ))),
+                ),
+            );
         }
         Ok((builder, cdr_capture, cancel_token))
     }

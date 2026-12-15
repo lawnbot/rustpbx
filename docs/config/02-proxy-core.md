@@ -488,9 +488,18 @@ Configure emergency call handling for local compliance.
 [proxy]
 [proxy.emergency]
 enabled = true
-numbers = ["110", "119", "120", "122", "911", "999"]
-emergency_trunk = "pstn-trunk"
+numbers = ["110", "112", "119", "120", "122", "911", "999"]
+emergency_trunk = "sip:112@sbc.example.com"
 ```
+
+- A call matches only if the whole dialled number is in `numbers`. `0112` or an
+  extension such as `6120` does not match.
+- `numbers` applies before extensions: with `112` in the list, extension 112 can
+  no longer be dialled.
+- `emergency_trunk` is a SIP URI, not a trunk name. All matching calls go to
+  exactly this URI; the dialled number is not added to it.
+- To require an outside line prefix, or to keep the dialled number, use routes
+  instead: see [Outside Line Prefix and Emergency Calls](04-routing.md#outside-line-prefix-and-emergency-calls).
 
 ## Identity & Privacy
 

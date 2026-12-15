@@ -116,6 +116,119 @@ dest = "provider-trunk" # Name of a defined trunk
 select = "sequential"
 ```
 
+### 外线前缀与紧急呼叫
+
+如果拨打外线需要先拨前缀（此处为 `0`），请在路由中去掉该前缀。本示例适用于已将紧急号码用作分机号的号码计划：拨 `112` 呼叫分机 112，只有拨 `0112` 才能呼叫紧急服务。否则请改为匹配 `^0?(110|112)$`，这样拨 `112` 和 `0112` 都能呼叫紧急服务。
+
+```toml
+# Emergency calls need the outside line prefix: 0110 / 0112 -> 110 / 112
+[[proxy.routes]]
+name = "emergency"
+priority = 1000
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^0(110|112)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+
+# All other outside calls
+[[proxy.routes]]
+name = "outside-line"
+priority = 10
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^0(.+)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+```
+
+| 拨号 | 结果 |
+|------|------|
+| `0112` | 匹配路由 `emergency`，中继收到 `112` |
+| `112` | 不匹配路由：呼叫分机 112，分机不存在时拒绝 |
+| `003023125112` | 匹配路由 `outside-line`，中继收到 `03023125112` |
+
+说明：
+- 使用这些路由时不要配置 `[proxy.emergency]`。它会把列表中的号码直接送往 `emergency_trunk`，即使存在同号分机。
+- 没有外线前缀时，改为匹配 `^(110|112)$`。
+- `emergency` 的优先级必须高于所有其他路由，包括 `reject` 路由。
+- 中继达到 `max_calls` 或 `max_cps` 上限时，紧急呼叫同样会被拒绝。请让 `emergency` 路由指向一个不设上限的独立中继。
+- 正式使用前，请与运营商约定进行测试呼叫。
+
+**其他国家**使用不同的号码。上面的示例适用于德国。
+
+| 国家 | 紧急号码 |
+|------|----------|
+| 德国 | `110` 报警，`112` 火警和急救 |
+| 中国 | `110` 报警，`119` 火警，`120` 急救，`122` 交通事故 |
+| 美国 | `911` |
+
+在中国，请替换 `emergency` 路由：
+
+```toml
+# China: 0110 / 0119 / 0120 / 0122 -> 110 / 119 / 120 / 122
+[[proxy.routes]]
+name = "emergency"
+priority = 1000
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^0(110|119|120|122)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+```
+
+在美国，47 CFR § 9.16（Kari's Law）要求 2020 年 2 月 16 日之后安装的电话系统无需前缀即可拨打 `911`，因此前缀必须是可选的，并且分机号不能是 `911`。该规定还要求在拨打 911 时通知现场人员，并提供可供调度的位置信息；这些路由不提供这两项功能。外线前缀通常为 `9`，请使用以下两条路由。此处 `emergency` 的优先级很重要，因为 `911` 也会匹配 `outside-line`：
+
+```toml
+# USA: 911 and 9911 -> 911
+[[proxy.routes]]
+name = "emergency"
+priority = 1000
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^9?(911)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+
+# All other outside calls, outside line prefix 9
+[[proxy.routes]]
+name = "outside-line"
+priority = 10
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^9(.+)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+```
+
+**来自运营商的呼叫**也会经过这些路由。如果运营商以 `03023125112` 的形式发送您自己的号码，就会匹配 `outside-line`，呼叫会被再次送出。请添加仅对该中继来话生效的路由，优先级介于 `outside-line` 与 `emergency` 之间：
+
+```toml
+# Calls from the provider to 030 23125-xxx, in any number format -> extension xxx
+[[proxy.routes]]
+name = "inbound"
+priority = 200
+source_trunks = ["pstn-trunk"]
+[proxy.routes.match]
+"to.user" = "^(?:\\+49|0049|0)3023125([1-9][0-9]{2})$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+
+# Never send any other call from the provider back out
+[[proxy.routes]]
+name = "inbound-unknown"
+priority = 100
+source_trunks = ["pstn-trunk"]
+action = "reject"
+reject = { code = 404, reason = "Not Found" }
+[proxy.routes.match]
+"to.user" = ".*"
+```
+
+- 将 `3023125` 和分机号长度替换为您自己的号段，并确认运营商在 `To` 头中使用的号码格式。
+- `source_trunks` 需要 `acl` 模块（默认启用），并且中继的 `inbound_hosts` 中要填写运营商的 IP 地址。主机名不会被解析。
+- 如果紧急呼叫使用指向同一运营商的独立中继，请为其设置 `direction = "outbound"`。否则来自运营商的呼叫可能会归到该中继，上述路由将不会匹配。
+
 ### 队列路由
 
 将呼叫送入队列。
