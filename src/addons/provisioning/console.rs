@@ -114,17 +114,43 @@ async fn list_devices(
         Err(e) => return server_error(e),
     };
     let now = chrono::Utc::now();
-    Json(json!({
-        "devices": devices.iter().map(|d| device_json(d, now)).collect::<Vec<_>>(),
-        "extensions": extensions.iter().map(|e| json!({
+    let mut extension_list = Vec::with_capacity(extensions.len());
+    for e in &extensions {
+        extension_list.push(json!({
             "id": e.id,
             "extension": e.extension,
             "display_name": e.display_name,
             "login_disabled": e.login_disabled,
-        })).collect::<Vec<_>>(),
+            "has_password": has_sip_password(&state, e).await,
+        }));
+    }
+    Json(json!({
+        "devices": devices.iter().map(|d| device_json(d, now)).collect::<Vec<_>>(),
+        "extensions": extension_list,
         "vendors": vendor_list(),
     }))
     .into_response()
+}
+
+/// Whether the extension has a SIP password. The core accepts an empty
+/// password for SIP, so such an extension is open to any device on the
+/// network, and the phonebook addon refuses it. Asks the user backend, which
+/// decrypts stored passwords; falls back to the raw column.
+async fn has_sip_password(state: &ConsoleState, ext: &extension::Model) -> bool {
+    let stored = ext.sip_password.as_deref().is_some_and(|p| !p.is_empty());
+    let Some(app) = state.app_state() else {
+        return stored;
+    };
+    match app
+        .sip_server()
+        .inner
+        .user_backend
+        .get_user(&ext.extension, None, None)
+        .await
+    {
+        Ok(Some(user)) => user.password.as_deref().is_some_and(|p| !p.is_empty()),
+        _ => stored,
+    }
 }
 
 fn server_error(e: impl std::fmt::Display) -> Response {

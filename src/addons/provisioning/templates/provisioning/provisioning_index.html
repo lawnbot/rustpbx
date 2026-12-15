@@ -26,6 +26,13 @@
         </div>
         {% endif %}
 
+        <template x-if="missingPassword().length">
+            <div class="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+                <span>{{ "provisioning.no_password_warning" | t }}</span>
+                <span class="font-semibold" x-text="missingPassword().map(e => e.extension).join(', ')"></span>
+            </div>
+        </template>
+
         <div class="rounded-xl bg-white p-4 text-sm text-slate-600 shadow-sm ring-1 ring-black/5">
             <span>{{ "provisioning.fetch_url_hint" | t }}</span>
             <code class="ml-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs"
@@ -65,7 +72,8 @@
                             </td>
                             <td class="px-4 py-3">
                                 <template x-for="(id, i) in d.line_ids" :key="id">
-                                    <div class="text-xs"><span class="text-slate-400" x-text="(i + 1) + ': '"></span><span x-text="extLabel(id)"></span></div>
+                                    <div class="text-xs"><span class="text-slate-400" x-text="(i + 1) + ': '"></span><span x-text="extLabel(id)"></span><span x-show="lacksPassword(id)" :title="tr('no_password_hint')"
+                                        class="ml-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">{{ "provisioning.no_password" | t }}</span></div>
                                 </template>
                             </td>
                             <td class="px-4 py-3">
@@ -200,7 +208,12 @@
             maxLines(id) { return (this.vendors.find(v => v.id === id) || {}).max_lines || 1; },
             formatMac(mac) { return (mac || '').match(/.{1,2}/g)?.join(':') || ''; },
             formatTime(ts) { return ts ? new Date(ts).toLocaleString() : ''; },
-            extText(e) { return e.extension + (e.display_name ? ' – ' + e.display_name : '') + (e.login_disabled ? ' (' + this.tr('disabled') + ')' : ''); },
+            extText(e) { return e.extension + (e.display_name ? ' – ' + e.display_name : '') + (e.login_disabled ? ' (' + this.tr('disabled') + ')' : '') + (e.has_password === false ? ' (' + this.tr('no_password') + ')' : ''); },
+            lacksPassword(id) { const e = this.extensions.find(x => x.id === id); return !!e && e.has_password === false; },
+            missingPassword() {
+                const ids = new Set(this.devices.flatMap(d => d.line_ids));
+                return this.extensions.filter(e => ids.has(e.id) && e.has_password === false);
+            },
             extLabel(id) {
                 const e = this.extensions.find(x => x.id === id);
                 return e ? this.extText(e) : '#' + id;
