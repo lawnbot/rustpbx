@@ -2356,6 +2356,7 @@ pub struct EmergencyConfig {
 fn default_emergency_numbers() -> Vec<String> {
     vec![
         "110".to_string(),
+        "112".to_string(),
         "119".to_string(),
         "120".to_string(),
         "122".to_string(),

@@ -78,6 +78,138 @@ dest = "provider-trunk" # Name of a defined trunk
 select = "sequential"
 ```
 
+### Outside Line Prefix and Emergency Calls
+If callers dial a prefix for an outside line (here `0`), strip it in the route.
+This example is for numbering plans that already use an emergency number as an
+extension: `112` rings extension 112, and only `0112` reaches the emergency
+service. Otherwise, match `^0?(110|112)$` so that both `112` and `0112` reach
+the emergency service.
+
+```toml
+# Emergency calls need the outside line prefix: 0110 / 0112 -> 110 / 112
+[[proxy.routes]]
+name = "emergency"
+priority = 1000
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^0(110|112)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+
+# All other outside calls
+[[proxy.routes]]
+name = "outside-line"
+priority = 10
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^0(.+)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+```
+
+| Dialled | Result |
+|---------|--------|
+| `0112` | route `emergency`, the trunk gets `112` |
+| `112` | no route: extension 112, or rejected if it does not exist |
+| `003023125112` | route `outside-line`, the trunk gets `03023125112` |
+
+Notes:
+- Leave `[proxy.emergency]` unset with these routes. It sends the bare numbers
+  in its list to `emergency_trunk`, even if an extension has the same number.
+- Without an outside line prefix, match `^(110|112)$` instead.
+- Keep the `emergency` priority above every other route, including `reject`
+  routes.
+- A trunk at its `max_calls` or `max_cps` limit also rejects emergency calls.
+  Point the `emergency` route to a separate trunk entry without limits.
+- Agree a test call with your provider before relying on these routes.
+
+**Other countries** need other numbers. The example above is for Germany.
+
+| Country | Emergency numbers |
+|---------|-------------------|
+| Germany | `110` police, `112` fire and ambulance |
+| China | `110` police, `119` fire, `120` ambulance, `122` traffic accidents |
+| USA | `911` |
+
+For China, replace the `emergency` route:
+
+```toml
+# China: 0110 / 0119 / 0120 / 0122 -> 110 / 119 / 120 / 122
+[[proxy.routes]]
+name = "emergency"
+priority = 1000
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^0(110|119|120|122)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+```
+
+In the USA, 47 CFR § 9.16 (Kari's Law) requires phone systems installed after
+February 16, 2020 to accept `911` without a prefix, so the prefix must be
+optional and no extension may be `911`. The rules also require a notification
+to staff on 911 calls and a dispatchable location; these routes provide neither.
+With the usual prefix `9`, use these two
+routes. The `emergency` priority matters here, because `911` also matches
+`outside-line`:
+
+```toml
+# USA: 911 and 9911 -> 911
+[[proxy.routes]]
+name = "emergency"
+priority = 1000
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^9?(911)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+
+# All other outside calls, outside line prefix 9
+[[proxy.routes]]
+name = "outside-line"
+priority = 10
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^9(.+)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+```
+
+**Calls from the provider** pass the same routes. If the provider sends your own
+number as `03023125112`, `outside-line` would match and send the call back out.
+Add routes that apply only to calls from the trunk, with a priority between
+`outside-line` and `emergency`:
+
+```toml
+# Calls from the provider to 030 23125-xxx, in any number format -> extension xxx
+[[proxy.routes]]
+name = "inbound"
+priority = 200
+source_trunks = ["pstn-trunk"]
+[proxy.routes.match]
+"to.user" = "^(?:\\+49|0049|0)3023125([1-9][0-9]{2})$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+
+# Never send any other call from the provider back out
+[[proxy.routes]]
+name = "inbound-unknown"
+priority = 100
+source_trunks = ["pstn-trunk"]
+action = "reject"
+reject = { code = 404, reason = "Not Found" }
+[proxy.routes.match]
+"to.user" = ".*"
+```
+
+- Replace `3023125` and the extension length with your own number range, and
+  check which format your provider sends in the `To` header.
+- `source_trunks` needs the `acl` module (on by default) and the provider's IP
+  addresses in the trunk's `inbound_hosts`. Host names are not resolved.
+- If emergency calls use a separate trunk entry to the same provider, set
+  `direction = "outbound"` on it. Otherwise a call from the provider may be
+  assigned to that entry, and these routes would not match.
+
 ### Queue Route
 Send traffic to a call queue.
 
