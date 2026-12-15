@@ -760,6 +760,7 @@ save = "保存"
             manifest_dir.join("src/addons/archive/locales"),
             manifest_dir.join("src/addons/queue/locales"),
             manifest_dir.join("src/addons/transcript/locales"),
+            manifest_dir.join("src/addons/provisioning/locales"),
         ];
 
         // 1. Every configured default locale's core TOML must parse cleanly.
