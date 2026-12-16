@@ -589,6 +589,7 @@ async fn build_render_data(
             .or_else(|| pbx_pickup_prefix(&proxy))
             .map(|code| code.trim().to_string())
             .filter(|code| !code.is_empty()),
+        blf_transfer: cfg.blf_transfer,
         resync_interval_mins: cfg.resync_interval_mins,
         protect_local_settings: cfg.protect_local_settings,
         blf,

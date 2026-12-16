@@ -176,6 +176,8 @@ allowed_ips = ["192.168.10.0/24"]
 # feature_key_sync = true
 # Yealink：BLF 按键闪烁时按下，拨打代答前缀 + 分机号。默认取 [proxy] pickup_prefix；"" 关闭
 # pickup_code = "**"
+# Yealink：通话中按下 BLF 按键："blind" 立即转接，"attended" 先咨询，"new_call" 仅拨号。未设置时使用话机默认值
+# blf_transfer = "blind"
 # time_zone = "+1"
 # time_zone_name = "Germany(Berlin)"
 # ntp_server = "pool.ntp.org"
