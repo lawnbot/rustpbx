@@ -140,6 +140,9 @@ allowed_ips = ["192.168.10.0/24"]
 # Yealink: pickup code a ringing BLF key dials before the extension.
 # Default: [proxy] pickup_prefix; "" turns BLF pickup off.
 # pickup_code = "**"
+# Yealink: a BLF key pressed during a call: "blind" transfers at once,
+# "attended" consults first, "new_call" only dials. Unset: the phone's default.
+# blf_transfer = "blind"
 # time_zone = "+1"
 # time_zone_name = "Germany(Berlin)"
 # ntp_server = "pool.ntp.org"

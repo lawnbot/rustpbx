@@ -4,6 +4,7 @@
 //! Fanvil follow the vendors' documentation and are marked untested; check
 //! the keys against the admin guide of the model before relying on them.
 
+use super::config::BlfTransfer;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -173,6 +174,7 @@ pub struct RenderData {
     pub feature_key_sync: bool,
     /// Directed call pickup code for ringing BLF keys (e.g. `**`).
     pub pickup_code: Option<String>,
+    pub blf_transfer: Option<BlfTransfer>,
     /// Minutes between re-fetches; `0` = power-on only.
     pub resync_interval_mins: u32,
     pub protect_local_settings: Option<bool>,
@@ -275,6 +277,14 @@ fn render_yealink(d: &RenderData) -> String {
     if let Some(code) = &d.pickup_code {
         kv("features.pickup.direct_pickup_enable", "1");
         kv("features.pickup.direct_pickup_code", code);
+    }
+    if let Some(mode) = d.blf_transfer {
+        let value = match mode {
+            BlfTransfer::NewCall => "0",
+            BlfTransfer::Attended => "1",
+            BlfTransfer::Blind => "2",
+        };
+        kv("transfer.dsskey_deal_type", value);
     }
     for (i, key) in d.blf.iter().enumerate() {
         let k = format!("linekey.{}", i + 1 + d.lines.len());
@@ -501,6 +511,7 @@ mod tests {
             }),
             feature_key_sync: true,
             pickup_code: Some("**".into()),
+            blf_transfer: Some(BlfTransfer::Blind),
             resync_interval_mins: 1440,
             protect_local_settings: Some(false),
             blf: vec![BlfKey {
@@ -580,10 +591,27 @@ mod tests {
         assert!(cfg.contains("linekey.2.value = 1002\n"));
         assert!(cfg.contains("linekey.2.extension = **1002\n"));
         assert!(cfg.contains("features.pickup.direct_pickup_code = **\n"));
+        assert!(cfg.contains("transfer.dsskey_deal_type = 2\n"));
         assert!(cfg.contains("static.auto_provision.server.password = devpass\n"));
         // A newline in a display name cannot inject another key.
         assert!(cfg.contains("account.1.display_name = Maxevil = 1\n"));
         assert!(!cfg.contains("\nevil = 1"));
+    }
+
+    #[test]
+    fn blf_transfer_mode_is_left_to_the_phone_unless_set() {
+        let mut d = data(Vendor::Yealink);
+        d.blf_transfer = None;
+        assert!(!render(&d).contains("transfer.dsskey_deal_type"));
+        for (mode, value) in [("new_call", "0"), ("attended", "1"), ("blind", "2")] {
+            let cfg: super::super::config::ProvisioningConfig =
+                toml::from_str(&format!("blf_transfer = \"{mode}\"")).unwrap();
+            d.blf_transfer = cfg.blf_transfer;
+            assert!(
+                render(&d).contains(&format!("transfer.dsskey_deal_type = {value}\n")),
+                "{mode}"
+            );
+        }
     }
 
     #[test]

@@ -40,6 +40,9 @@ pub struct ProvisioningConfig {
     /// followed by the watched extension. Default: `[proxy] pickup_prefix`; an empty
     /// string turns BLF pickup off.
     pub pickup_code: Option<String>,
+    /// What a BLF key does when pressed during a call (Yealink
+    /// `transfer.dsskey_deal_type`). Unset: the phone's default.
+    pub blf_transfer: Option<BlfTransfer>,
     /// Yealink `local_time.time_zone`, e.g. `+1`.
     pub time_zone: Option<String>,
     /// Yealink `local_time.time_zone_name`, e.g. `Germany(Berlin)`.
@@ -62,6 +65,18 @@ pub struct ProvisioningConfig {
     pub protect_local_settings: Option<bool>,
 }
 
+/// Action of a BLF key pressed during a call.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BlfTransfer {
+    /// Put the call on hold and dial the extension.
+    NewCall,
+    /// Consult the extension; the transfer completes on the transfer key.
+    Attended,
+    /// Transfer the call to the extension at once.
+    Blind,
+}
+
 impl Default for ProvisioningConfig {
     fn default() -> Self {
         Self {
@@ -77,6 +92,7 @@ impl Default for ProvisioningConfig {
             phonebook_name: "Phonebook".to_string(),
             feature_key_sync: None,
             pickup_code: None,
+            blf_transfer: None,
             time_zone: None,
             time_zone_name: None,
             ntp_server: None,
