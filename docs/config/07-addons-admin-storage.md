@@ -109,6 +109,9 @@ Yealink phones find the URL through PnP, DHCP (custom option, then option
 66, then 43) or the static setting in the phone (web UI: *Auto Provision →
 Server URL*). Newer firmware (e.g. AX83H) asks for `<mac>.boot` first; the
 addon answers it for assigned devices with an include of `<mac>.cfg`.
+Every Yealink account gets *Caller ID Source = PAI-FROM*
+(`account.X.cid_source = 2`), so after a transfer the phone shows the party
+the PBX names in `P-Asserted-Identity` instead of the transferor.
 
 Untested vendors follow the vendors' documentation; check the keys against
 the admin guide of your model, or supply your own template.
