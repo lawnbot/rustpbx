@@ -481,6 +481,32 @@ impl PresenceManager {
         }
     }
 
+    /// Mirror an extension's stored DND flag into presence, so BLF keys and
+    /// `dnd_action` see it at once. An offline phone stays offline; its next
+    /// registration picks the flag up. Switching off only clears `dnd`, not
+    /// a busy or away status set by other means.
+    pub async fn apply_dnd_flag(&self, user: &str, on: bool) {
+        let current = self.get_state(user);
+        let status = match (on, &current.status) {
+            (_, PresenceStatus::Offline) => return,
+            (true, PresenceStatus::Dnd) => return,
+            (true, _) => PresenceStatus::Dnd,
+            (false, PresenceStatus::Dnd) => PresenceStatus::Idle,
+            (false, _) => return,
+        };
+        self.update_state(
+            user,
+            PresenceState {
+                status,
+                last_updated: chrono::Utc::now().timestamp(),
+                expires_at: current.expires_at,
+                ..Default::default()
+            },
+            &EventSource::Local,
+        )
+        .await;
+    }
+
     /// State store of the RFC 4235 dialog event package. Call sessions report
     /// their legs here; `Event: dialog` subscriptions read from it.
     pub fn dialog_events(&self) -> &Arc<DialogEventManager> {
@@ -1208,7 +1234,7 @@ impl PresenceManager {
                             let business = self.business_status(&user).await;
                             recovered = business.clone();
                             match register_recovery_status(business.as_ref()) {
-                                // DND switched on from the phone survives a
+                                // DND set from the phone or the API survives a
                                 // reboot: the flag lives on the extension.
                                 PresenceStatus::Idle if self.extension_dnd(&user).await => {
                                     PresenceStatus::Dnd
@@ -2920,6 +2946,70 @@ mod tests {
             register_recovery_status(Some(&away)),
             PresenceStatus::Away("2".into())
         );
+    }
+
+    /// An extension's stored DND flag wins over the plain `Idle` a
+    /// registration recovers to, so DND survives a phone reboot.
+    #[tokio::test]
+    async fn register_recovery_restores_stored_dnd() {
+        use crate::models::{extension, migration::Migrator};
+        use sea_orm::{ActiveModelTrait, ConnectOptions, Database};
+        use sea_orm_migration::MigratorTrait;
+        let mut opts = ConnectOptions::new("sqlite::memory:");
+        opts.max_connections(1);
+        let db = Database::connect(opts).await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        for (ext, dnd) in [("1001", true), ("1002", false)] {
+            extension::ActiveModel {
+                extension: Set(ext.to_string()),
+                do_not_disturb: Set(dnd),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+
+        let manager = PresenceManager::new(Some(db));
+        for ext in ["1001", "1002"] {
+            let loc = Location {
+                aor: Uri::try_from(format!("sip:{ext}@localhost").as_str()).unwrap(),
+                ..Default::default()
+            };
+            manager
+                .handle_locator_event(LocatorEvent::Registered(loc), &EventSource::Local)
+                .await;
+        }
+        assert_eq!(manager.get_state("1001").status, PresenceStatus::Dnd);
+        assert_eq!(manager.get_state("1002").status, PresenceStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn apply_dnd_flag_switches_only_between_idle_and_dnd() {
+        let manager = PresenceManager::new(None);
+        let status = |status| PresenceState {
+            status,
+            ..Default::default()
+        };
+
+        // An offline phone stays offline; its registration picks DND up.
+        manager.apply_dnd_flag("1001", true).await;
+        assert_eq!(manager.get_state("1001").status, PresenceStatus::Offline);
+
+        manager
+            .update_state("1001", status(PresenceStatus::Idle), &EventSource::Local)
+            .await;
+        manager.apply_dnd_flag("1001", true).await;
+        assert_eq!(manager.get_state("1001").status, PresenceStatus::Dnd);
+        manager.apply_dnd_flag("1001", false).await;
+        assert_eq!(manager.get_state("1001").status, PresenceStatus::Idle);
+
+        // Switching DND off leaves a status set by other means alone.
+        manager
+            .update_state("1001", status(PresenceStatus::Busy), &EventSource::Local)
+            .await;
+        manager.apply_dnd_flag("1001", false).await;
+        assert_eq!(manager.get_state("1001").status, PresenceStatus::Busy);
     }
 
     /// 反向业务状态来源的桩：返回预置状态。

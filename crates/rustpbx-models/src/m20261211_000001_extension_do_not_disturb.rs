@@ -1,9 +1,9 @@
 use sea_orm_migration::prelude::*;
 
-/// Adds `do_not_disturb` to rustpbx_extensions: a persistent DND flag the
-/// phone sets with a feature code or feature-key sync. Presence `dnd` is
-/// volatile (a re-REGISTER after offline recovers to idle), so the flag is
-/// what survives a phone reboot.
+/// Adds `do_not_disturb` to rustpbx_extensions: a persistent DND flag set
+/// with a feature code, feature-key sync, the REST API or the console.
+/// Presence `dnd` is volatile (a re-REGISTER after offline recovers to
+/// idle), so the flag is what survives a phone reboot.
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
