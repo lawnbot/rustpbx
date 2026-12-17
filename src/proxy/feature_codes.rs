@@ -280,6 +280,9 @@ pub async fn set_forward_in(
         }
         None => {
             if current.forward_to(kind).is_none() {
+                // Nothing to clear; resend the state anyway, so a key that
+                // is out of step with the PBX falls back.
+                ctx.presence.feature_events().notify_changed(user);
                 return Ok(Ok(current));
             }
             active.call_forwarding_mode = Set(Some("none".to_string()));

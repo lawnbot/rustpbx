@@ -133,6 +133,8 @@ struct FeaturePhone {
     server: std::net::SocketAddr,
     call_id: String,
     cseq: u32,
+    /// NOTIFYs received so far, also those read while waiting for a response.
+    notifies: std::sync::atomic::AtomicUsize,
 }
 
 impl FeaturePhone {
@@ -142,6 +144,7 @@ impl FeaturePhone {
             server,
             call_id: uuid::Uuid::new_v4().simple().to_string(),
             cseq: 0,
+            notifies: Default::default(),
         })
     }
 
@@ -229,6 +232,8 @@ impl FeaturePhone {
         .await??;
         let text = String::from_utf8_lossy(&buf[..n]).into_owned();
         if text.starts_with("NOTIFY") {
+            self.notifies
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut ok = String::from("SIP/2.0 200 OK\r\n");
             for line in text.lines().take_while(|l| !l.is_empty()) {
                 let name = line
@@ -245,6 +250,20 @@ impl FeaturePhone {
             self.socket.send_to(ok.as_bytes(), peer).await?;
         }
         Ok(text)
+    }
+
+    /// Read until nothing arrives for `quiet`; returns the NOTIFY count.
+    async fn notifies_until_quiet(&self, quiet: std::time::Duration) -> Result<usize> {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            match tokio::time::timeout(quiet, self.socket.peek_from(&mut buf)).await {
+                Ok(peeked) => {
+                    peeked?;
+                    self.receive().await?;
+                }
+                Err(_) => return Ok(self.notifies.load(std::sync::atomic::Ordering::SeqCst)),
+            }
+        }
     }
 
     async fn wait_notify(&self, wanted: &str) -> Result<()> {
@@ -338,6 +357,48 @@ async fn dnd_set_through_the_api_updates_the_dnd_key() -> Result<()> {
     phone
         .wait_notify("<doNotDisturbOn>true</doNotDisturbOn>")
         .await?;
+    server.stop();
+    Ok(())
+}
+
+/// One NOTIFY per feature: DND and the three forwardings.
+const FULL_STATE: usize = 4;
+const QUIET: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// A key press reaches the phone's dialog once: the stored change pushes the
+/// state to every subscriber, so the SUBSCRIBE must not send it again.
+#[tokio::test]
+async fn dnd_key_press_sends_the_state_once() -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
+    let (server, db) = server().await?;
+    let mut phone = FeaturePhone::new(server.proxy_addr).await?;
+    let login = Some(("alice", "password123"));
+    let (status, _) = phone
+        .subscribe("alice", "alice", None, login, DND_ON)
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(phone.notifies_until_quiet(QUIET).await?, FULL_STATE);
+    assert!(row(&db, "alice").await.do_not_disturb);
+    server.stop();
+    Ok(())
+}
+
+/// Switching off a forwarding that is already off stores nothing, yet the
+/// phone still gets the state once, so its key falls back.
+#[tokio::test]
+async fn forward_off_without_forwarding_still_answers_once() -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
+    let (server, _db) = server().await?;
+    let mut phone = FeaturePhone::new(server.proxy_addr).await?;
+    let login = Some(("alice", "password123"));
+    let forward_off = "<SetForwarding xmlns=\"http://www.ecma-international.org/standards/ecma-323/csta/ed3\">\
+        <device>alice</device><forwardingType>forwardImmediate</forwardingType>\
+        <activateForward>false</activateForward><forwardDN></forwardDN></SetForwarding>";
+    let (status, _) = phone
+        .subscribe("alice", "alice", None, login, forward_off)
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(phone.notifies_until_quiet(QUIET).await?, FULL_STATE);
     server.stop();
     Ok(())
 }
