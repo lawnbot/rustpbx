@@ -558,7 +558,7 @@ async fn create_extension(
     }
 
     if model.do_not_disturb {
-        project_dnd(&state, &model.extension, true).await;
+        features_changed(&state, &model.extension, Some(true), false).await;
     }
 
     // Notify addons that an extension was created.
@@ -767,11 +767,27 @@ async fn update_extension(
     // Capture the original extension before model is consumed.
     let current_ext = model.extension.clone();
     let stored_dnd = model.do_not_disturb;
+    let stored_forwarding = (
+        model.call_forwarding_mode.clone(),
+        model.call_forwarding_destination.clone(),
+        model.call_forwarding_timeout,
+    );
 
     let mut payload = payload;
     if let Err(response) = encipher_extension_password(&state, &mut payload.sip_password).await {
         return response;
     }
+    let forwarding = (
+        payload
+            .call_forwarding_mode
+            .clone()
+            .or(stored_forwarding.0.clone()),
+        payload
+            .call_forwarding_destination
+            .clone()
+            .or(stored_forwarding.1.clone()),
+        payload.call_forwarding_timeout.or(stored_forwarding.2),
+    );
     let mut active: ExtensionActiveModel = model.into();
     if let Some(ref extension) = payload.extension {
         active.extension = Set(extension.clone());
@@ -831,13 +847,12 @@ async fn update_extension(
     }
 
     let ext = payload.extension.clone().unwrap_or(current_ext);
-    // Only a change of the stored flag touches presence: the console sends
-    // the field on every save, which must not clear a DND the phone set.
-    if let Some(do_not_disturb) = payload.do_not_disturb
-        && do_not_disturb != stored_dnd
-        && !ext.is_empty()
-    {
-        project_dnd(&state, &ext, do_not_disturb).await;
+    // Only a change of the stored values touches presence and the phones:
+    // the console sends every field on each save, which must not clear a
+    // DND the phone set.
+    let dnd_change = payload.do_not_disturb.filter(|dnd| *dnd != stored_dnd);
+    if !ext.is_empty() {
+        features_changed(&state, &ext, dnd_change, forwarding != stored_forwarding).await;
     }
 
     // Notify addons that an extension was updated.
@@ -853,12 +868,23 @@ async fn update_extension(
     Json(json!({"status": "ok"})).into_response()
 }
 
-/// Show an extension's DND flag in presence right away (BLF keys,
-/// `dnd_action`). Without a running SIP server the flag is only stored; the
-/// phone's next registration picks it up.
-async fn project_dnd(state: &ConsoleState, extension: &str, on: bool) {
+/// See [`crate::proxy::feature_codes::stored_state_changed`]. Without a
+/// running SIP server the values are only stored; the phone's next
+/// registration picks DND up.
+async fn features_changed(
+    state: &ConsoleState,
+    extension: &str,
+    dnd: Option<bool>,
+    forwarding_changed: bool,
+) {
     if let Some(server) = state.sip_server() {
-        server.presence_manager.apply_dnd_flag(extension, on).await;
+        crate::proxy::feature_codes::stored_state_changed(
+            &server,
+            extension,
+            dnd,
+            forwarding_changed,
+        )
+        .await;
     }
 }
 
