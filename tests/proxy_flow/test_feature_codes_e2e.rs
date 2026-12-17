@@ -309,3 +309,35 @@ async fn dnd_key_of_another_line_is_refused() -> Result<()> {
     server.stop();
     Ok(())
 }
+
+/// DND changed outside the phone (REST API, console) reaches the phone's
+/// DND key at once: the PBX sends a NOTIFY with the stored state.
+#[tokio::test]
+async fn dnd_set_through_the_api_updates_the_dnd_key() -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
+    let (server, db) = server().await?;
+    let mut phone = FeaturePhone::new(server.proxy_addr).await?;
+    let login = Some(("alice", "password123"));
+    let (status, _) = phone.subscribe("alice", "alice", None, login, "").await?;
+    assert_eq!(status, 200);
+    phone
+        .wait_notify("<doNotDisturbOn>false</doNotDisturbOn>")
+        .await?;
+
+    // What PATCH /api/extensions/{id} with "do_not_disturb": true does.
+    let mut active: extension::ActiveModel = row(&db, "alice").await.into();
+    active.do_not_disturb = Set(true);
+    active.update(&db).await?;
+    rustpbx::proxy::feature_codes::stored_state_changed(
+        &server.server_ref,
+        "alice",
+        Some(true),
+        false,
+    )
+    .await;
+    phone
+        .wait_notify("<doNotDisturbOn>true</doNotDisturbOn>")
+        .await?;
+    server.stop();
+    Ok(())
+}

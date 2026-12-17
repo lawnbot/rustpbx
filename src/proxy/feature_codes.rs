@@ -13,8 +13,7 @@
 
 use crate::config::FeatureCodesConfig;
 use crate::models::extension;
-use crate::proxy::cluster_event::EventSource;
-use crate::proxy::presence::{PresenceManager, PresenceState, PresenceStatus};
+use crate::proxy::presence::PresenceManager;
 use crate::proxy::server::SipServerInner;
 use crate::proxy::user::UserBackend;
 use anyhow::{Result, anyhow};
@@ -238,34 +237,9 @@ pub async fn set_dnd_in(
     active.do_not_disturb = Set(on);
     active.updated_at = Set(chrono::Utc::now());
     let model = active.update(db).await?;
-    project_dnd(ctx.presence, user, on).await;
+    ctx.presence.apply_dnd_flag(user, on).await;
     changed(ctx, user);
     Ok(Ok(FeatureState::from_model(&model)))
-}
-
-/// Mirror the DND flag into presence. An offline phone stays offline; the
-/// registration recovery picks the flag up when it comes back.
-pub async fn project_dnd(presence: &PresenceManager, user: &str, on: bool) {
-    let current = presence.get_state(user);
-    let status = match (on, &current.status) {
-        (_, PresenceStatus::Offline) => return,
-        (true, PresenceStatus::Dnd) => return,
-        (true, _) => PresenceStatus::Dnd,
-        (false, PresenceStatus::Dnd) => PresenceStatus::Idle,
-        (false, _) => return,
-    };
-    presence
-        .update_state(
-            user,
-            PresenceState {
-                status,
-                last_updated: chrono::Utc::now().timestamp(),
-                expires_at: current.expires_at,
-                ..Default::default()
-            },
-            &EventSource::Local,
-        )
-        .await;
 }
 
 /// Turn forwarding of `kind` on (`Some(target)`) or off (`None`). Off only
@@ -334,6 +308,29 @@ pub async fn set_no_answer_timeout(server: &SipServerInner, user: &str, secs: i3
     active.update(db).await?;
     ctx.users.invalidate(user);
     Ok(())
+}
+
+/// DND (`dnd`: the new value) or forwarding of `user` was changed in the
+/// database by someone else (REST API, console): show DND in presence right
+/// away (BLF keys, `dnd_action`), drop the cached SIP user and tell phones
+/// that sync their feature keys.
+pub async fn stored_state_changed(
+    server: &SipServerInner,
+    user: &str,
+    dnd: Option<bool>,
+    forwarding_changed: bool,
+) {
+    if dnd.is_none() && !forwarding_changed {
+        return;
+    }
+    if let Some(on) = dnd {
+        server.presence_manager.apply_dnd_flag(user, on).await;
+    }
+    server.user_backend.invalidate(user);
+    server
+        .presence_manager
+        .feature_events()
+        .notify_changed(user);
 }
 
 /// After a change: drop the cached SIP user (routing reads forwarding from
@@ -453,6 +450,8 @@ mod tests {
 
     mod db {
         use super::super::*;
+        use crate::proxy::cluster_event::EventSource;
+        use crate::proxy::presence::{PresenceState, PresenceStatus};
         use crate::proxy::user::MemoryUserBackend;
         use sea_orm::{ActiveModelTrait, Database};
         use sea_orm_migration::{MigrationTrait, SchemaManager};
