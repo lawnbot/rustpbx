@@ -2310,15 +2310,24 @@ impl PresenceModule {
                     + std::time::Duration::from_secs(expires as u64),
             },
         );
+        info!(line, expires, "as-feature-event: subscription accepted");
 
         let module = self.clone();
         let feature_cfg = config.feature_codes.clone();
         crate::utils::spawn(async move {
-            if let Some(request) = request {
-                module.apply_feature_request(&line, &feature_cfg, request).await;
+            let pushed = match request {
+                Some(request) => {
+                    module
+                        .apply_feature_request(&line, &feature_cfg, request)
+                        .await
+                }
+                None => false,
+            };
+            if pushed {
+                return;
             }
-            // Changes already pushed to every subscriber; a plain (re)SUBSCRIBE
-            // gets the state on its own dialog.
+            // Nothing pushed to every subscriber yet (a plain (re)SUBSCRIBE,
+            // or a request that failed): send the state on this dialog only.
             if let Some(sub) = module
                 .manager
                 .feature_events()
@@ -2332,12 +2341,15 @@ impl PresenceModule {
         Ok(())
     }
 
+    /// Apply a key press from the phone. Returns whether the state has
+    /// already been queued for every subscriber of `line` (this phone's
+    /// dialog included), so the caller does not send it a second time.
     async fn apply_feature_request(
         &self,
         line: &str,
         cfg: &crate::config::FeatureCodesConfig,
         request: crate::proxy::as_feature_event::SetRequest,
-    ) {
+    ) -> bool {
         use crate::proxy::as_feature_event::{SECS_PER_RING, SetRequest};
         use crate::proxy::feature_codes as fc;
         let result = match request {
@@ -2350,7 +2362,7 @@ impl PresenceModule {
             } => {
                 let target = if on { target.as_deref() } else { None };
                 if on && target.is_none() {
-                    return;
+                    return false;
                 }
                 let result = fc::set_forward(&self.server, cfg, line, kind, target).await;
                 if let (Some(rings), fc::ForwardKind::NoAnswer, true) = (ring_count, kind, on) {
@@ -2362,14 +2374,23 @@ impl PresenceModule {
                 result
             }
         };
+        // A stored change pushes the state to every subscriber
+        // (`feature_codes::changed`); a refusal resends the unchanged one.
         match result {
-            Ok(Ok(_)) => info!(line, "as-feature-event: feature changed from the phone"),
+            Ok(Ok(_)) => {
+                info!(line, "as-feature-event: feature changed from the phone");
+                true
+            }
             Ok(Err(refusal)) => {
                 info!(line, ?refusal, "as-feature-event: change refused");
                 // Resend the unchanged state so the phone key falls back.
                 self.manager.feature_events().notify_changed(line);
+                true
             }
-            Err(e) => warn!(error = %e, line, "as-feature-event: change failed"),
+            Err(e) => {
+                warn!(error = %e, line, "as-feature-event: change failed");
+                false
+            }
         }
     }
 
@@ -2409,6 +2430,11 @@ impl PresenceModule {
             .expires
             .saturating_duration_since(std::time::Instant::now())
             .as_secs();
+        info!(
+            line,
+            dnd = state.dnd,
+            "as-feature-event: sending feature state to the phone"
+        );
         for body in afe::render_all(line, &state) {
             let headers = vec![
                 rsipstack::sip::Header::Event(rsipstack::sip::headers::Event::new(afe::EVENT)),
