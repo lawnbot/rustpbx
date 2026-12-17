@@ -65,6 +65,7 @@ async fn build(section: &str, bans: Option<BanConfig>) -> Fixture {
     );
     let state = AppStateBuilder::new()
         .with_config(config)
+        .with_skip_sip_bind()
         .build()
         .await
         .expect("build test app state");
