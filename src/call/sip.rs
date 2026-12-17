@@ -133,7 +133,19 @@ pub(crate) async fn send_pager_message_awaiting_response(
 pub(crate) async fn send_talk_notify(
     dialog_layer: &DialogLayer,
     endpoint: Arc<rsipstack::transaction::endpoint::EndpointInner>,
+    target: Box<rsipstack::dialog::invitation::InviteOption>,
+) -> anyhow::Result<Option<rsipstack::sip::Response>> {
+    send_event_notify(dialog_layer, endpoint, target, "talk").await
+}
+
+/// An out-of-dialog NOTIFY with `Event: <event>` and no body to a device,
+/// e.g. `check-sync` to make a desk phone fetch its configuration again.
+/// Sent like [`send_talk_notify`]; returns the device's final response.
+pub(crate) async fn send_event_notify(
+    dialog_layer: &DialogLayer,
+    endpoint: Arc<rsipstack::transaction::endpoint::EndpointInner>,
     mut target: Box<rsipstack::dialog::invitation::InviteOption>,
+    event: &str,
 ) -> anyhow::Result<Option<rsipstack::sip::Response>> {
     use rsipstack::sip::{HeadersExt, ToTypedHeader};
     use rsipstack::transaction::{
@@ -144,7 +156,7 @@ pub(crate) async fn send_talk_notify(
     target.offer = None;
     target.content_type = None;
     target.headers = Some(vec![
-        rsipstack::sip::Header::Event(rsipstack::sip::headers::Event::new("talk")),
+        rsipstack::sip::Header::Event(rsipstack::sip::headers::Event::new(event)),
         rsipstack::sip::Header::SubscriptionState(
             rsipstack::sip::headers::SubscriptionState::new("active"),
         ),
@@ -152,7 +164,7 @@ pub(crate) async fn send_talk_notify(
     let mut request = dialog_layer.make_invite_request(&target)?;
     request.body = Vec::new();
     // The INVITE builder defaults to `Content-Type: application/sdp`; the
-    // talk NOTIFY has no body.
+    // NOTIFY has no body.
     request
         .headers
         .retain(|h| !matches!(h, rsipstack::sip::Header::ContentType(_)));

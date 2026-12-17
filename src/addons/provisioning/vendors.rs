@@ -5,6 +5,7 @@
 //! the keys against the admin guide of the model before relying on them.
 
 use super::config::BlfTransfer;
+pub use super::models::KeyKind;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -147,6 +148,15 @@ pub struct BlfKey {
     pub label: String,
 }
 
+/// One programmable key, in key order (after the line keys on Yealink).
+#[derive(Debug, Clone, Serialize)]
+pub struct KeyData {
+    pub kind: KeyKind,
+    /// Extension (`blf`) or number (`speed_dial`); empty otherwise.
+    pub value: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PhonebookData {
     pub url: String,
@@ -178,7 +188,10 @@ pub struct RenderData {
     /// Minutes between re-fetches; `0` = power-on only.
     pub resync_interval_mins: u32,
     pub protect_local_settings: Option<bool>,
+    /// The BLF keys among `keys`, for templates written before key layouts.
     pub blf: Vec<BlfKey>,
+    /// Programmable keys: the device's own layout or the automatic BLF keys.
+    pub keys: Vec<KeyData>,
     pub time_zone: Option<String>,
     pub time_zone_name: Option<String>,
     pub ntp_server: Option<String>,
@@ -290,16 +303,28 @@ fn render_yealink(d: &RenderData) -> String {
         };
         kv("transfer.dsskey_deal_type", value);
     }
-    for (i, key) in d.blf.iter().enumerate() {
+    for (i, key) in d.keys.iter().enumerate() {
         let k = format!("linekey.{}", i + 1 + d.lines.len());
-        kv(&format!("{k}.type"), "16");
-        kv(&format!("{k}.value"), &key.number);
+        // Yealink DSS key types: 16 BLF, 13 speed dial, 5 DND, 0 unused.
+        let kind = match key.kind {
+            KeyKind::Blf => "16",
+            KeyKind::SpeedDial => "13",
+            KeyKind::Dnd => "5",
+            KeyKind::None => "0",
+        };
+        kv(&format!("{k}.type"), kind);
+        if key.kind == KeyKind::None {
+            continue;
+        }
+        kv(&format!("{k}.value"), &key.value);
         kv(&format!("{k}.label"), &key.label);
         kv(&format!("{k}.line"), "1");
         // Pressed while the watched extension rings, the key dials this
         // code followed by the ringing extension it reads from the BLF
         // NOTIFY (`**` + `112`), so the field holds the code only.
-        if let Some(code) = &d.pickup_code {
+        if key.kind == KeyKind::Blf
+            && let Some(code) = &d.pickup_code
+        {
             kv(&format!("{k}.extension"), code);
         }
     }
@@ -388,12 +413,16 @@ fn render_snom(d: &RenderData) -> String {
         xml(&server)
     ));
     s.push_str("</phone-settings>\n<functionKeys>\n");
-    for (i, key) in d.blf.iter().enumerate() {
+    for (i, key) in d.keys.iter().enumerate() {
+        let function = match key.kind {
+            KeyKind::Blf => format!("blf &lt;sip:{}@{}&gt;", xml(&key.value), xml(&d.sip_host)),
+            KeyKind::SpeedDial => format!("speed {}", xml(&key.value)),
+            KeyKind::Dnd => "dnd".to_string(),
+            KeyKind::None => "none".to_string(),
+        };
         s.push_str(&format!(
-            "  <fkey idx=\"{i}\" context=\"active\" label=\"{}\" perm=\"\">blf &lt;sip:{}@{}&gt;</fkey>\n",
+            "  <fkey idx=\"{i}\" context=\"active\" label=\"{}\" perm=\"\">{function}</fkey>\n",
             xml(&key.label),
-            xml(&key.number),
-            xml(&d.sip_host)
         ));
     }
     s.push_str("</functionKeys>\n</settings>\n");
@@ -487,6 +516,94 @@ fn render_fanvil(d: &RenderData) -> String {
     s
 }
 
+// ── Custom settings ──────────────────────────────────────────────────────
+
+/// Compile a custom-settings template without rendering it, so the console
+/// can refuse a syntax error before it is stored.
+pub fn check_custom(template: &str) -> Result<(), String> {
+    let env = minijinja::Environment::new();
+    env.template_from_str(template)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Render a custom-settings template with the device's data. Every printed
+/// value is escaped for the vendor's format (no line breaks in key-value
+/// files, XML escaping in XML files), so a name cannot add settings.
+pub fn render_custom(vendor: Vendor, template: &str, data: &RenderData) -> Result<String, String> {
+    let mut env = minijinja::Environment::new();
+    env.set_formatter(move |out, _state, value| {
+        if value.is_undefined() || value.is_none() {
+            return Ok(());
+        }
+        let text = value.to_string();
+        let escaped = match vendor {
+            Vendor::Snom | Vendor::Grandstream => xml(&text),
+            Vendor::Yealink | Vendor::Fanvil => line_value(&text),
+        };
+        out.write_str(&escaped)
+            .map_err(|_| minijinja::Error::new(minijinja::ErrorKind::WriteFailure, "write failed"))
+    });
+    env.render_str(template, data).map_err(|e| e.to_string())
+}
+
+/// Add rendered custom settings to a generated configuration.
+///
+/// * Yealink: a `key = value` line replaces the generated line of the same
+///   key, so custom settings override built-in ones.
+/// * Snom: inserted before `</settings>`; wrap settings in
+///   `<phone-settings>` or `<functionKeys>`.
+/// * Grandstream: P-values inserted before `</config>`.
+/// * Fanvil: inserted before `<<END OF FILE>>`.
+///
+/// For the XML and Fanvil formats a repeated setting is up to the phone.
+pub fn apply_custom(vendor: Vendor, base: String, custom: &str) -> String {
+    let custom = custom.trim();
+    if custom.is_empty() {
+        return base;
+    }
+    match vendor {
+        Vendor::Yealink => {
+            let key_of = |line: &str| -> Option<String> {
+                let line = line.trim();
+                if line.starts_with('#') {
+                    return None;
+                }
+                line.split_once('=')
+                    .map(|(key, _)| key.trim().to_string())
+                    .filter(|key| !key.is_empty())
+            };
+            let overridden: std::collections::HashSet<String> =
+                custom.lines().filter_map(key_of).collect();
+            let mut out: String = base
+                .lines()
+                .filter(|line| key_of(line).is_none_or(|key| !overridden.contains(&key)))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            out.push_str("# Custom settings\n");
+            for line in custom.lines() {
+                // The version header belongs to the first line only.
+                if line.trim_start().starts_with("#!version") {
+                    continue;
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+            out
+        }
+        Vendor::Snom => insert_before(base, "</settings>", custom),
+        Vendor::Grandstream => insert_before(base, "  </config>", custom),
+        Vendor::Fanvil => insert_before(base, "<<END OF FILE>>", custom),
+    }
+}
+
+fn insert_before(base: String, marker: &str, custom: &str) -> String {
+    match base.rfind(marker) {
+        Some(at) => format!("{}{custom}\n{}", &base[..at], &base[at..]),
+        None => format!("{base}{custom}\n"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,6 +637,11 @@ mod tests {
             protect_local_settings: Some(false),
             blf: vec![BlfKey {
                 number: "1002".into(),
+                label: "Erika".into(),
+            }],
+            keys: vec![KeyData {
+                kind: KeyKind::Blf,
+                value: "1002".into(),
                 label: "Erika".into(),
             }],
             time_zone: Some("+1".into()),
@@ -638,5 +760,123 @@ mod tests {
         }
         let fanvil = render(&data(Vendor::Fanvil));
         assert!(fanvil.contains("SIP1 Register User      :1001\n"));
+    }
+
+    fn key(kind: KeyKind, value: &str, label: &str) -> KeyData {
+        KeyData {
+            kind,
+            value: value.into(),
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn yealink_key_layout_sets_each_key_type() {
+        let mut d = data(Vendor::Yealink);
+        d.keys = vec![
+            key(KeyKind::Blf, "1002", "Erika"),
+            key(KeyKind::SpeedDial, "7000", "Lager"),
+            key(KeyKind::Dnd, "", "DND"),
+            key(KeyKind::None, "", ""),
+        ];
+        let cfg = render(&d);
+        // Line 1 is linekey 1; the layout starts at linekey 2.
+        for (k, kind) in [(2, "16"), (3, "13"), (4, "5"), (5, "0")] {
+            assert!(
+                cfg.contains(&format!("linekey.{k}.type = {kind}\n")),
+                "linekey {k}: {cfg}"
+            );
+        }
+        assert!(cfg.contains("linekey.3.value = 7000\n"));
+        assert!(cfg.contains("linekey.3.label = Lager\n"));
+        assert!(cfg.contains("linekey.2.extension = **\n"));
+        assert!(
+            !cfg.contains("linekey.3.extension"),
+            "only BLF keys carry the pickup code"
+        );
+        assert!(
+            !cfg.contains("linekey.5.value"),
+            "an unused key stays empty"
+        );
+    }
+
+    #[test]
+    fn snom_key_layout_maps_to_function_keys() {
+        let mut d = data(Vendor::Snom);
+        d.keys = vec![
+            key(KeyKind::SpeedDial, "7000", "Lager"),
+            key(KeyKind::Dnd, "", "DND"),
+        ];
+        let cfg = render(&d);
+        assert!(cfg.contains(">speed 7000</fkey>"), "{cfg}");
+        assert!(cfg.contains("label=\"DND\" perm=\"\">dnd</fkey>"), "{cfg}");
+    }
+
+    #[test]
+    fn yealink_custom_settings_override_generated_lines() {
+        let d = data(Vendor::Yealink);
+        let custom = render_custom(
+            Vendor::Yealink,
+            "#!version:1.0.0.1\nlang.gui = English\nstatic.security.user_password = user:{{ mac }}\n",
+            &d,
+        )
+        .unwrap();
+        let cfg = apply_custom(Vendor::Yealink, render(&d), &custom);
+        assert!(!cfg.contains("lang.gui = German"), "{cfg}");
+        assert_eq!(cfg.matches("lang.gui = English\n").count(), 1);
+        assert!(cfg.contains("static.security.user_password = user:805ec0123456\n"));
+        assert_eq!(
+            cfg.matches("#!version").count(),
+            1,
+            "only the generated header"
+        );
+        assert!(cfg.starts_with("#!version:1.0.0.1\n"));
+    }
+
+    #[test]
+    fn custom_values_cannot_add_settings() {
+        let d = data(Vendor::Yealink);
+        let custom = render_custom(
+            Vendor::Yealink,
+            "custom.label = {{ lines[0].display_name }}",
+            &d,
+        )
+        .unwrap();
+        assert_eq!(custom, "custom.label = Maxevil = 1");
+        let xml_custom = render_custom(
+            Vendor::Snom,
+            "<user_pass idx=\"1\">{{ lines[0].password }}</user_pass>",
+            &data(Vendor::Snom),
+        )
+        .unwrap();
+        assert_eq!(
+            xml_custom,
+            "<user_pass idx=\"1\">s3cret&amp;&lt;</user_pass>"
+        );
+    }
+
+    #[test]
+    fn custom_settings_go_inside_the_xml_and_fanvil_files() {
+        for (vendor, closing) in [
+            (Vendor::Snom, "</settings>"),
+            (Vendor::Grandstream, "  </config>"),
+            (Vendor::Fanvil, "<<END OF FILE>>"),
+        ] {
+            let cfg = apply_custom(vendor, render(&data(vendor)), "CUSTOM-LINE");
+            let custom_at = cfg.find("CUSTOM-LINE").expect("inserted");
+            assert!(custom_at < cfg.rfind(closing).unwrap(), "{vendor:?}: {cfg}");
+        }
+        let untouched = render(&data(Vendor::Snom));
+        assert_eq!(
+            apply_custom(Vendor::Snom, untouched.clone(), "  \n"),
+            untouched
+        );
+    }
+
+    #[test]
+    fn custom_syntax_errors_are_found_before_rendering() {
+        assert!(check_custom("lang.gui = {{ language }}").is_ok());
+        assert!(check_custom("lang.gui = {{ language").is_err());
+        assert!(check_custom("{% if %}").is_err());
     }
 }

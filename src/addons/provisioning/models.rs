@@ -3,7 +3,7 @@
 use sea_orm::entity::prelude::*;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::schema::{
-    json, json_null, string_len, string_len_null, timestamp_with_time_zone as timestamp,
+    json, json_null, string_len, string_len_null, text_null, timestamp_with_time_zone as timestamp,
     timestamp_with_time_zone_null as timestamp_null,
 };
 use sea_orm_migration::sea_query::ColumnDef;
@@ -23,8 +23,15 @@ pub struct Model {
     pub label: Option<String>,
     /// Extension ids, one per SIP account (line 1 first).
     pub lines: Json,
-    /// BLF key extension numbers; `null` = automatic.
+    /// BLF key extension numbers; `null` = automatic. Superseded by
+    /// `key_layout`; still read for devices saved before it existed.
     pub blf: Option<Json>,
+    /// The device's own key layout (see [`KeySpec`]); `null` = automatic
+    /// BLF keys.
+    pub key_layout: Option<Json>,
+    /// Device-specific settings: a template added to the generated
+    /// configuration (see `vendors::apply_custom`).
+    pub custom_settings: Option<String>,
     /// SHA-256 (hex) of the per-device provisioning password.
     #[serde(skip_serializing)]
     pub secret_hash: Option<String>,
@@ -53,9 +60,53 @@ impl Model {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
     }
 
+    /// The device's own key layout; a BLF list saved before key layouts
+    /// existed reads as BLF keys. `None` = automatic.
+    pub fn keys(&self) -> Option<Vec<KeySpec>> {
+        if let Some(layout) = &self.key_layout {
+            return serde_json::from_value(layout.clone()).ok();
+        }
+        self.blf_numbers().map(|numbers| {
+            numbers
+                .into_iter()
+                .map(|value| KeySpec {
+                    kind: KeyKind::Blf,
+                    value,
+                    label: String::new(),
+                })
+                .collect()
+        })
+    }
+
     pub fn is_armed(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
         self.armed_until.is_some_and(|until| until > now)
     }
+}
+
+/// What a programmable key does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyKind {
+    /// Busy lamp field of an extension; picks up when it rings.
+    Blf,
+    /// Dials a number.
+    SpeedDial,
+    /// Do-not-disturb toggle.
+    Dnd,
+    /// Left unassigned.
+    None,
+}
+
+/// One key of a device's own layout, in key order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KeySpec {
+    pub kind: KeyKind,
+    /// Extension (`blf`) or number (`speed_dial`); empty otherwise.
+    #[serde(default)]
+    pub value: String,
+    /// Shown on the phone; empty = the extension's name or the number.
+    #[serde(default)]
+    pub label: String,
 }
 
 pub struct Migration;
@@ -86,6 +137,8 @@ impl MigrationTrait for Migration {
                     .col(string_len_null(Column::Label, 160))
                     .col(json(Column::Lines))
                     .col(json_null(Column::Blf))
+                    .col(json_null(Column::KeyLayout))
+                    .col(text_null(Column::CustomSettings))
                     .col(string_len_null(Column::SecretHash, 64))
                     .col(timestamp_null(Column::ArmedUntil))
                     .col(timestamp_null(Column::LastFetchAt))
@@ -102,5 +155,48 @@ impl MigrationTrait for Migration {
         manager
             .drop_table(Table::drop().table(Entity).to_owned())
             .await
+    }
+}
+
+/// Adds `key_layout` and `custom_settings` to devices created before they
+/// existed.
+pub struct KeyLayoutMigration;
+
+impl MigrationName for KeyLayoutMigration {
+    fn name(&self) -> &str {
+        "provisioning_devices_key_layout"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for KeyLayoutMigration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        // One column per statement: SQLite adds a single column at a time.
+        let table = "rustpbx_provisioning_devices";
+        if !manager.has_column(table, "key_layout").await? {
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Entity)
+                        .add_column(json_null(Column::KeyLayout))
+                        .to_owned(),
+                )
+                .await?;
+        }
+        if !manager.has_column(table, "custom_settings").await? {
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Entity)
+                        .add_column(text_null(Column::CustomSettings))
+                        .to_owned(),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        Ok(())
     }
 }

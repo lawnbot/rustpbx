@@ -147,7 +147,7 @@ allowed_ips = ["192.168.10.0/24"]
 # time_zone_name = "Germany(Berlin)"
 # ntp_server = "pool.ntp.org"
 # language = "German"
-# 未单独设置 BLF 时：第一条线路所在部门的同事，最多 blf_max 个
+# 设备未单独设置按键时：第一条线路所在部门的同事，最多 blf_max 个
 # blf_auto_department = true
 # blf_max = 10
 # 模板覆盖：<template_dir>/<vendor>.j2（minijinja）替换内置格式
@@ -159,6 +159,21 @@ allowed_ips = ["192.168.10.0/24"]
 ```
 
 `<mac>.boot` 文件设置 `overwrite_mode = 1`：在控制台中删除的按键或设置（如 BLF 按键）在话机上恢复为出厂默认值。
+
+### 按键、自定义设置与远程重新加载
+
+**按设备设置按键。** 默认情况下，设备获得第一条线路所在部门同事的 BLF 按键。在设备对话框中取消勾选“自动 BLF 按键”即可按顺序自行设置按键：`BLF`（分机）、`快速拨号`（号码）、`免打扰` 或 `未使用`。标签为空时使用分机名称或号码。Yealink 上按键排在线路键之后；Snom 写入功能键。Grandstream 和 Fanvil 不写入按键。
+
+**自定义设置**在不替换内置模板的前提下追加厂商特定设置：页面底部为某厂商所有设备设置一个块，设备对话框中为单台设备设置一个块，按此顺序应用。它们使用话机自身的格式，是 minijinja 模板，可使用与模板覆盖相同的值（`mac`、`lines`、`keys`、`sip_host` 等）；输出的每个值都按格式转义，名称无法借此添加设置。
+
+* Yealink：一行 `key = value` 会替换生成配置中相同键的行，例如 `lang.gui = English` 或 `static.security.user_password = user:<密码>`。
+* Snom：插入到 `</settings>` 之前；设置需包在 `<phone-settings>` 或 `<functionKeys>` 中。
+* Grandstream：P 值插入到 `</config>` 之前。
+* Fanvil：插入到 `<<END OF FILE>>` 之前。
+
+保存时拒绝语法错误。话机获取配置时出错的模板会被省略并记录日志，话机仍会得到其余配置。**预览**显示设备将获得的配置，密码已隐藏。
+
+**重新加载 / 重启**向设备第一条线路的注册地址发送带 `Event: check-sync`（`reboot=false` 或 `reboot=true`）的 SIP `NOTIFY`。话机在 `reboot=false` 时是否重启取决于其自身设置（Yealink：`sip.notify_reboot_enable`，可通过自定义设置配置）。控制台会显示话机是接受、拒绝、未响应还是未注册。
 
 ### 安全
 
