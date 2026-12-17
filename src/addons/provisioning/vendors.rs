@@ -262,6 +262,10 @@ fn render_yealink(d: &RenderData) -> String {
             &format!("{a}.sip_server.1.transport_type"),
             &yealink_transport(&d.transport).to_string(),
         );
+        // Caller ID from P-Asserted-Identity, else From: the PBX names the
+        // new party with an in-dialog PAI after a transfer, which the
+        // default (From only) ignores on received calls.
+        kv(&format!("{a}.cid_source"), "2");
     }
     let sync = if d.feature_key_sync { "1" } else { "0" };
     kv("features.feature_key_sync.enable", sync);
@@ -576,6 +580,7 @@ mod tests {
         assert!(cfg.contains("account.1.user_name = 1001\n"));
         assert!(cfg.contains("account.1.password = s3cret&<\n"));
         assert!(cfg.contains("account.1.sip_server.1.address = pbx.lan\n"));
+        assert!(cfg.contains("account.1.cid_source = 2\n"));
         assert!(
             cfg.contains(
                 "remote_phonebook.data.1.url = http://pbx.lan:8080/phonebook/yealink.xml\n"

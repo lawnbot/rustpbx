@@ -151,6 +151,8 @@ addons = ["phonebook"]
 Yealink 话机通过 PnP、DHCP（自定义选项，其次选项 66，再次选项 43）或话机中的静态设置
 （网页：*Auto Provision → Server URL*）获取地址。较新的固件（如 AX83H）首先请求 `<mac>.boot`，
 插件为已分配的设备返回包含 `<mac>.cfg` 的引导文件。
+每个 Yealink 账号都设置 *Caller ID Source = PAI-FROM*（`account.X.cid_source = 2`），
+这样转接后话机显示 PBX 在 `P-Asserted-Identity` 中告知的新通话方，而不是转接人。
 
 未测试的厂商依据厂商文档实现，请对照话机型号的管理手册核对配置项，或提供自定义模板。
 
