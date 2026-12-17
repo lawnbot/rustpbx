@@ -496,6 +496,7 @@ async fn department_colleagues_become_blf_keys() {
 #[test]
 fn console_payload_validation() {
     use super::console::{DevicePayload, validate};
+    use super::models::{KeyKind, KeySpec};
     let payload = |mac: &str, vendor: &str, lines: Vec<i64>| DevicePayload {
         mac: Some(mac.to_string()),
         vendor: Some(vendor.to_string()),
@@ -503,6 +504,8 @@ fn console_payload_validation() {
         label: Some(String::new()),
         lines,
         blf: None,
+        keys: None,
+        custom_settings: None,
     };
     let ok = validate(&payload("80:5E:C0:12:34:56", "yealink", vec![3, 3, 4])).unwrap();
     assert_eq!(ok.mac, MAC);
@@ -516,6 +519,111 @@ fn console_payload_validation() {
     let mut bad_blf = payload(MAC, "yealink", vec![1]);
     bad_blf.blf = Some(vec!["101".into(), "1\n02".into()]);
     assert!(validate(&bad_blf).is_err());
+
+    // The older BLF list becomes a key layout.
+    let mut old_blf = payload(MAC, "yealink", vec![1]);
+    old_blf.blf = Some(vec!["101".into(), " ".into()]);
+    let keys = validate(&old_blf).unwrap().keys.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(
+        (keys[0].kind, keys[0].value.as_str()),
+        (KeyKind::Blf, "101")
+    );
+
+    let mut layout = payload(MAC, "yealink", vec![1]);
+    layout.keys = Some(vec![
+        KeySpec {
+            kind: KeyKind::SpeedDial,
+            value: " 7000 ".into(),
+            label: "Lager\n".into(),
+        },
+        KeySpec {
+            kind: KeyKind::Dnd,
+            value: "ignored".into(),
+            label: String::new(),
+        },
+    ]);
+    let keys = validate(&layout).unwrap().keys.unwrap();
+    assert_eq!(keys[0].value, "7000");
+    assert_eq!(keys[0].label, "Lager", "no control characters in labels");
+    assert_eq!(keys[1].value, "", "a DND key has no number");
+    layout.keys = Some(vec![KeySpec {
+        kind: KeyKind::Blf,
+        value: String::new(),
+        label: String::new(),
+    }]);
+    assert!(validate(&layout).is_err(), "a BLF key needs an extension");
+
+    let mut custom = payload(MAC, "yealink", vec![1]);
+    custom.custom_settings = Some("lang.gui = {{ language }}".into());
+    assert!(validate(&custom).unwrap().custom_settings.is_some());
+    custom.custom_settings = Some("   ".into());
+    assert_eq!(validate(&custom).unwrap().custom_settings, None);
+    custom.custom_settings = Some("lang.gui = {{ language".into());
+    assert!(validate(&custom).is_err(), "a syntax error is refused");
+}
+
+#[tokio::test]
+async fn key_layout_and_custom_settings_reach_the_phone() {
+    let fx = build(LAN_ONLY, None).await;
+    let mut active: models::ActiveModel = add_device(
+        &fx.state,
+        vec![fx.alice],
+        Some(chrono::Duration::minutes(30)),
+    )
+    .await
+    .into();
+    active.key_layout = Set(Some(serde_json::json!([
+        { "kind": "blf", "value": "202" },
+        { "kind": "speed_dial", "value": "7000", "label": "Lager" },
+        { "kind": "dnd" },
+    ])));
+    active.custom_settings = Set(Some("lang.gui = English\n".into()));
+    active.update(fx.state.db()).await.expect("store layout");
+    vendor_settings::ActiveModel {
+        vendor: Set("yealink".into()),
+        custom_settings: Set("static.security.user_password = user:{{ mac }}\n".into()),
+        updated_at: Set(chrono::Utc::now()),
+    }
+    .insert(fx.state.db())
+    .await
+    .expect("store vendor settings");
+
+    let (status, body) = fetch(&fx.app, DEVICE_URI, LAN, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value_of(&body, "linekey.2.type").as_deref(), Some("16"));
+    assert_eq!(value_of(&body, "linekey.2.label").as_deref(), Some("Bob"));
+    assert_eq!(value_of(&body, "linekey.3.type").as_deref(), Some("13"));
+    assert_eq!(value_of(&body, "linekey.3.label").as_deref(), Some("Lager"));
+    assert_eq!(value_of(&body, "linekey.4.type").as_deref(), Some("5"));
+    assert_eq!(value_of(&body, "lang.gui").as_deref(), Some("English"));
+    assert_eq!(
+        value_of(&body, "static.security.user_password").as_deref(),
+        Some(format!("user:{MAC}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn broken_custom_settings_leave_the_configuration_intact() {
+    let fx = build(LAN_ONLY, None).await;
+    let mut active: models::ActiveModel = add_device(
+        &fx.state,
+        vec![fx.alice],
+        Some(chrono::Duration::minutes(30)),
+    )
+    .await
+    .into();
+    // Stored past the console's check, e.g. by an older version.
+    active.custom_settings = Set(Some("lang.gui = {{ language".into()));
+    active.update(fx.state.db()).await.expect("store settings");
+
+    let (status, body) = fetch(&fx.app, DEVICE_URI, LAN, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        value_of(&body, "account.1.user_name").as_deref(),
+        Some("201")
+    );
+    assert!(!body.contains("Custom settings"), "{body}");
 }
 
 #[test]

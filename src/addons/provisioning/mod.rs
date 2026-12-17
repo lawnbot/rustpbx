@@ -40,10 +40,11 @@ pub mod config;
 #[cfg(feature = "console")]
 mod console;
 pub mod models;
+pub mod vendor_settings;
 pub mod vendors;
 
 pub use config::ProvisioningConfig;
-use vendors::{BlfKey, FileRequest, LineData, PhonebookData, RenderData, Vendor};
+use vendors::{BlfKey, FileRequest, KeyData, KeyKind, LineData, PhonebookData, RenderData, Vendor};
 
 pub const ADDON_ID: &str = "provisioning";
 const AUTH_METHOD: &str = "PROVISIONING";
@@ -66,6 +67,107 @@ pub(crate) struct Ctx {
     pub state: AppState,
     pub config: ProvisioningConfig,
     networks: Vec<IpNet>,
+}
+
+impl Ctx {
+    /// Context outside the fetch route (console preview).
+    #[cfg(feature = "console")]
+    pub(crate) fn for_state(state: AppState) -> Self {
+        let config = load_config(&state);
+        let networks = config.networks().0;
+        Self {
+            state,
+            config,
+            networks,
+        }
+    }
+}
+
+/// Where a configuration is served from: the host the phone used and
+/// whether it came over HTTPS.
+pub(crate) struct Origin {
+    pub host: String,
+    pub port: Option<u16>,
+    pub secure: bool,
+}
+
+/// Most keys a device's own layout may hold.
+pub(crate) const KEYS_MAX: usize = 64;
+
+/// What a `check-sync` NOTIFY asks of a phone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneAction {
+    /// Fetch the configuration again without restarting.
+    Resync,
+    /// Restart (fetches the configuration and renews its subscriptions).
+    Reboot,
+}
+
+impl PhoneAction {
+    fn event(self) -> &'static str {
+        match self {
+            Self::Resync => "check-sync;reboot=false",
+            Self::Reboot => "check-sync;reboot=true",
+        }
+    }
+}
+
+/// How a phone answered a `check-sync` NOTIFY.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotifyOutcome {
+    /// The phone accepted it (2xx).
+    Accepted,
+    /// The phone refused it, e.g. 489 or 403 when it ignores check-sync.
+    Refused(u16),
+    /// No registration of the extension.
+    NotRegistered,
+    /// No final answer within five seconds.
+    NoAnswer,
+}
+
+/// Send `Event: check-sync` to the phone registered as `extension`, the way
+/// the PBX reaches it for a call. How a phone reacts is its own setting
+/// (Yealink: `sip.notify_reboot_enable`).
+pub async fn notify_phone(
+    server: &crate::proxy::server::SipServerInner,
+    extension: &str,
+    action: PhoneAction,
+) -> anyhow::Result<NotifyOutcome> {
+    let Some(location) = crate::call::sip::resolve_agent_registration(server, extension).await
+    else {
+        return Ok(NotifyOutcome::NotRegistered);
+    };
+    let caller = location
+        .registered_aor
+        .clone()
+        .unwrap_or_else(|| location.aor.clone());
+    let contact = server
+        .contact_uri_for_location(&location)
+        .ok_or_else(|| anyhow::anyhow!("no SIP Contact for the check-sync NOTIFY"))?;
+    let target = Box::new(rsipstack::dialog::invitation::InviteOption {
+        callee: location.aor.clone(),
+        caller,
+        contact,
+        destination: location.destination.clone(),
+        ..Default::default()
+    });
+    let sent = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::call::sip::send_event_notify(
+            &server.dialog_layer,
+            server.endpoint.inner.clone(),
+            target,
+            action.event(),
+        ),
+    )
+    .await;
+    Ok(match sent {
+        Ok(Ok(Some(response))) if response.status_code.code() < 300 => NotifyOutcome::Accepted,
+        Ok(Ok(Some(response))) => NotifyOutcome::Refused(response.status_code.code()),
+        Ok(Ok(None)) | Err(_) => NotifyOutcome::NoAnswer,
+        Ok(Err(e)) => return Err(e),
+    })
 }
 
 /// Whether the PBX accepts feature-key sync (`[proxy.feature_codes]
@@ -132,7 +234,11 @@ impl Addon for ProvisioningAddon {
     }
 
     fn migrations(&self) -> Vec<Box<dyn sea_orm_migration::MigrationTrait>> {
-        vec![Box::new(models::Migration)]
+        vec![
+            Box::new(models::Migration),
+            Box::new(models::KeyLayoutMigration),
+            Box::new(vendor_settings::Migration),
+        ]
     }
 
     fn locales_dir(&self) -> Option<String> {
@@ -334,7 +440,7 @@ async fn fetch_handler(
         let Some((host, port)) = request_host(&headers) else {
             return plain(StatusCode::BAD_REQUEST);
         };
-        let url = provisioning_url(&ctx.config, vendor, &client, &host, port);
+        let url = provisioning_url(&ctx.config, vendor, client.is_secure, &host, port);
         return config_response(vendor, vendors::render_yealink_boot(&url, &mac));
     }
 
@@ -370,18 +476,18 @@ async fn fetch_handler(
         Grant::Setup(secret) => Some((mac.clone(), secret.clone())),
         Grant::Authenticated => None,
     };
-    let data = match build_render_data(&ctx, &device, vendor, &headers, &client, credentials).await
-    {
-        Ok(data) => data,
+    let Some((host, port)) = request_host(&headers) else {
+        return plain(StatusCode::BAD_REQUEST);
+    };
+    let origin = Origin {
+        host,
+        port,
+        secure: client.is_secure,
+    };
+    let body = match render_device(&ctx, &device, vendor, &origin, credentials).await {
+        Ok(rendered) => rendered.body,
         Err(e) => {
             tracing::error!(error = %e, mac, "provisioning: building the configuration failed");
-            return plain(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    };
-    let body = match render_with_override(&ctx.config, &data) {
-        Ok(body) => body,
-        Err(e) => {
-            tracing::error!(error = %e, mac, "provisioning: template override failed");
             return plain(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
@@ -458,7 +564,7 @@ async fn report_failure(
     }
 }
 
-fn request_host(headers: &HeaderMap) -> Option<(String, Option<u16>)> {
+pub(crate) fn request_host(headers: &HeaderMap) -> Option<(String, Option<u16>)> {
     let host = headers.get(header::HOST)?.to_str().ok()?.trim();
     if host.is_empty() {
         return None;
@@ -478,14 +584,14 @@ fn request_host(headers: &HeaderMap) -> Option<(String, Option<u16>)> {
 fn provisioning_url(
     cfg: &ProvisioningConfig,
     vendor: Vendor,
-    client: &ClientAddr,
+    secure: bool,
     req_host: &str,
     req_port: Option<u16>,
 ) -> String {
     match &cfg.provisioning_url {
         Some(url) => format!("{}/{}/", url.trim_end_matches('/'), vendor.id()),
         None => {
-            let scheme = if client.is_secure { "https" } else { "http" };
+            let scheme = if secure { "https" } else { "http" };
             let host = match req_port {
                 Some(port) => format!("{req_host}:{port}"),
                 None => req_host.to_string(),
@@ -495,19 +601,71 @@ fn provisioning_url(
     }
 }
 
-async fn build_render_data(
+/// A device's configuration and what went wrong with its custom settings.
+pub(crate) struct Rendered {
+    pub body: String,
+    /// Custom settings that failed to render and were left out.
+    pub custom_errors: Vec<String>,
+}
+
+/// The configuration of `device`: the built-in template (or the
+/// `<vendor>.j2` override), then the vendor's and the device's custom
+/// settings. A custom template that fails to render is left out and
+/// logged, so a typo does not take a phone's whole configuration away.
+pub(crate) async fn render_device(
     ctx: &Ctx,
     device: &models::Model,
     vendor: Vendor,
-    headers: &HeaderMap,
-    client: &ClientAddr,
+    origin: &Origin,
+    credentials: Option<(String, String)>,
+) -> anyhow::Result<Rendered> {
+    let data = build_render_data(ctx, device, vendor, origin, credentials).await?;
+    render_data(ctx, device, &data).await
+}
+
+pub(crate) async fn render_data(
+    ctx: &Ctx,
+    device: &models::Model,
+    data: &RenderData,
+) -> anyhow::Result<Rendered> {
+    let mut body = render_with_override(&ctx.config, data)?;
+    let mut custom_errors = Vec::new();
+    let vendor_settings = vendor_settings::Entity::find_by_id(data.vendor.id().to_string())
+        .one(ctx.state.db())
+        .await?
+        .map(|row| row.custom_settings);
+    for (scope, template) in [
+        ("vendor", vendor_settings),
+        ("device", device.custom_settings.clone()),
+    ] {
+        let Some(template) = template.filter(|t| !t.trim().is_empty()) else {
+            continue;
+        };
+        match vendors::render_custom(data.vendor, &template, data) {
+            Ok(custom) => body = vendors::apply_custom(data.vendor, body, &custom),
+            Err(error) => {
+                tracing::warn!(mac = device.mac, scope, %error, "provisioning: custom settings left out");
+                custom_errors.push(format!("{scope}: {error}"));
+            }
+        }
+    }
+    Ok(Rendered {
+        body,
+        custom_errors,
+    })
+}
+
+pub(crate) async fn build_render_data(
+    ctx: &Ctx,
+    device: &models::Model,
+    vendor: Vendor,
+    origin: &Origin,
     credentials: Option<(String, String)>,
 ) -> anyhow::Result<RenderData> {
     use crate::models::extension;
     let db = ctx.state.db();
     let cfg = &ctx.config;
-    let (req_host, req_port) =
-        request_host(headers).ok_or_else(|| anyhow::anyhow!("request without Host header"))?;
+    let (req_host, req_port) = (origin.host.clone(), origin.port);
 
     let mut lines = Vec::new();
     for (i, id) in device
@@ -552,12 +710,20 @@ async fn build_render_data(
         });
     }
 
-    let blf = blf_keys(ctx, device, lines.first().map(|l| l.extension.as_str())).await?;
+    let keys = device_keys(ctx, device, lines.first().map(|l| l.extension.as_str())).await?;
+    let blf = keys
+        .iter()
+        .filter(|key| key.kind == KeyKind::Blf)
+        .map(|key| BlfKey {
+            number: key.value.clone(),
+            label: key.label.clone(),
+        })
+        .collect();
 
     let proxy = ctx.state.config().proxy.clone();
     let sip_host = cfg.sip_server.clone().unwrap_or_else(|| req_host.clone());
     let sip_port = cfg.sip_port.or(proxy.udp_port).unwrap_or(5060);
-    let provisioning_url = provisioning_url(cfg, vendor, client, &req_host, req_port);
+    let provisioning_url = provisioning_url(cfg, vendor, origin.secure, &req_host, req_port);
     let phonebook = match (&cfg.phonebook_url, lines.first()) {
         (Some(url), Some(line)) => Some(PhonebookData {
             url: url.replace("{vendor}", vendor.id()),
@@ -593,6 +759,7 @@ async fn build_render_data(
         resync_interval_mins: cfg.resync_interval_mins,
         protect_local_settings: cfg.protect_local_settings,
         blf,
+        keys,
         time_zone: cfg.time_zone.clone(),
         time_zone_name: cfg.time_zone_name.clone(),
         ntp_server: cfg.ntp_server.clone(),
@@ -600,13 +767,13 @@ async fn build_render_data(
     })
 }
 
-/// BLF keys: the device's own list, else colleagues of the first line's
-/// departments (when enabled).
-async fn blf_keys(
+/// Programmable keys: the device's own layout, else BLF keys for the
+/// colleagues of the first line's departments (when enabled).
+async fn device_keys(
     ctx: &Ctx,
     device: &models::Model,
     own: Option<&str>,
-) -> anyhow::Result<Vec<BlfKey>> {
+) -> anyhow::Result<Vec<KeyData>> {
     use crate::models::{extension, extension_department};
     let db = ctx.state.db();
     let max = ctx.config.blf_max;
@@ -616,16 +783,27 @@ async fn blf_keys(
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| ext.extension.clone())
     };
-    if let Some(numbers) = device.blf_numbers() {
+    if let Some(specs) = device.keys() {
         let mut keys = Vec::new();
-        for number in numbers.into_iter().take(max) {
-            let found = extension::Entity::find()
-                .filter(extension::Column::Extension.eq(&number))
-                .one(db)
-                .await?;
-            keys.push(BlfKey {
-                label: found.as_ref().map(label).unwrap_or_else(|| number.clone()),
-                number,
+        for spec in specs.into_iter().take(KEYS_MAX) {
+            let own_label = spec.label.trim().to_string();
+            let label = match spec.kind {
+                _ if !own_label.is_empty() => own_label,
+                KeyKind::Blf => extension::Entity::find()
+                    .filter(extension::Column::Extension.eq(&spec.value))
+                    .one(db)
+                    .await?
+                    .as_ref()
+                    .map(label)
+                    .unwrap_or_else(|| spec.value.clone()),
+                KeyKind::SpeedDial => spec.value.clone(),
+                KeyKind::Dnd => "DND".to_string(),
+                KeyKind::None => String::new(),
+            };
+            keys.push(KeyData {
+                kind: spec.kind,
+                value: spec.value,
+                label,
             });
         }
         return Ok(keys);
@@ -668,8 +846,9 @@ async fn blf_keys(
     Ok(colleagues
         .iter()
         .take(max)
-        .map(|ext| BlfKey {
-            number: ext.extension.clone(),
+        .map(|ext| KeyData {
+            kind: KeyKind::Blf,
+            value: ext.extension.clone(),
             label: label(ext),
         })
         .collect())

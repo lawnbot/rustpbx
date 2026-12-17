@@ -66,3 +66,6 @@ mod test_wire_lint;
 
 #[path = "proxy_flow/test_dialog_blf_e2e.rs"]
 mod test_dialog_blf_e2e;
+
+#[path = "proxy_flow/test_provisioning_notify_e2e.rs"]
+mod test_provisioning_notify_e2e;

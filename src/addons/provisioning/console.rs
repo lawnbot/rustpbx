@@ -3,7 +3,8 @@
 //! Viewing needs `extensions:read`, changes need `extensions:write`: a
 //! device assignment hands an extension's SIP password to a phone.
 
-use super::models::{self, ActiveModel, Column, Entity};
+use super::models::{self, ActiveModel, Column, Entity, KeyKind, KeySpec};
+use super::vendor_settings;
 use super::vendors::{self, Vendor};
 use crate::console::config_helpers::json_error;
 use crate::console::{ConsoleState, middleware::AuthRequired};
@@ -13,7 +14,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
@@ -38,7 +39,17 @@ pub fn api_urls() -> Router<Arc<ConsoleState>> {
         )
         .route("/provisioning/devices/{id}/arm", post(arm_device))
         .route("/provisioning/devices/{id}/disarm", post(disarm_device))
+        .route("/provisioning/devices/{id}/notify", post(notify_device))
+        .route("/provisioning/devices/{id}/preview", get(preview_device))
+        .route("/provisioning/vendor-settings", get(list_vendor_settings))
+        .route(
+            "/provisioning/vendor-settings/{vendor}",
+            put(save_vendor_settings),
+        )
 }
+
+/// Largest custom-settings template accepted.
+const CUSTOM_SETTINGS_MAX: usize = 16 * 1024;
 
 fn settings(state: &ConsoleState) -> super::ProvisioningConfig {
     state
@@ -89,6 +100,7 @@ fn device_json(device: &models::Model, now: chrono::DateTime<chrono::Utc>) -> Va
         obj.insert("has_secret".into(), json!(device.secret_hash.is_some()));
         obj.insert("line_ids".into(), json!(device.line_ids()));
         obj.insert("blf_numbers".into(), json!(device.blf_numbers()));
+        obj.insert("keys".into(), json!(device.keys()));
     }
     value
 }
@@ -166,8 +178,12 @@ pub(crate) struct DevicePayload {
     pub label: Option<String>,
     #[serde(default)]
     pub lines: Vec<i64>,
-    /// `None` = automatic BLF keys.
+    /// BLF extensions; the older form of `keys`. `None` = automatic.
     pub blf: Option<Vec<String>>,
+    /// The device's own key layout; `None` (and no `blf`) = automatic.
+    pub keys: Option<Vec<KeySpec>>,
+    /// Template added to the generated configuration.
+    pub custom_settings: Option<String>,
 }
 
 /// A validated payload.
@@ -178,7 +194,8 @@ pub(crate) struct DeviceInput {
     pub model: Option<String>,
     pub label: Option<String>,
     pub lines: Vec<i64>,
-    pub blf: Option<Vec<String>>,
+    pub keys: Option<Vec<KeySpec>>,
+    pub custom_settings: Option<String>,
 }
 
 fn trimmed(value: &Option<String>, max: usize) -> Option<String> {
@@ -216,26 +233,20 @@ pub(crate) fn validate(payload: &DevicePayload) -> Result<DeviceInput, String> {
             vendor.max_lines()
         ));
     }
-    let blf = match &payload.blf {
-        None => None,
-        Some(numbers) => {
-            let mut out = Vec::new();
-            for n in numbers {
-                let n = n.trim();
-                if n.is_empty() {
-                    continue;
-                }
-                if n.len() > 32
-                    || !n
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "*#+".contains(c))
-                {
-                    return Err(format!("invalid BLF number: {n}"));
-                }
-                out.push(n.to_string());
-            }
-            Some(out)
-        }
+    let keys = match (&payload.keys, &payload.blf) {
+        (Some(keys), _) => Some(validate_keys(keys)?),
+        (None, Some(numbers)) => Some(validate_keys(
+            &numbers
+                .iter()
+                .filter(|n| !n.trim().is_empty())
+                .map(|n| KeySpec {
+                    kind: KeyKind::Blf,
+                    value: n.clone(),
+                    label: String::new(),
+                })
+                .collect::<Vec<_>>(),
+        )?),
+        (None, None) => None,
     };
     Ok(DeviceInput {
         mac,
@@ -243,8 +254,62 @@ pub(crate) fn validate(payload: &DevicePayload) -> Result<DeviceInput, String> {
         model: trimmed(&payload.model, 64),
         label: trimmed(&payload.label, 128),
         lines,
-        blf,
+        keys,
+        custom_settings: validate_custom(payload.custom_settings.as_deref())?,
     })
+}
+
+fn valid_number(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "*#+".contains(c))
+}
+
+pub(crate) fn validate_keys(keys: &[KeySpec]) -> Result<Vec<KeySpec>, String> {
+    if keys.len() > super::KEYS_MAX {
+        return Err(format!("at most {} keys", super::KEYS_MAX));
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let value = key.value.trim().to_string();
+        let value = match key.kind {
+            KeyKind::Blf | KeyKind::SpeedDial => {
+                if !valid_number(&value) {
+                    return Err(format!("invalid key number: {value}"));
+                }
+                value
+            }
+            KeyKind::Dnd | KeyKind::None => String::new(),
+        };
+        let label: String = key
+            .label
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        out.push(KeySpec {
+            kind: key.kind,
+            value,
+            label: label.trim().to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// A custom-settings template: empty means none; a syntax error is refused.
+pub(crate) fn validate_custom(template: Option<&str>) -> Result<Option<String>, String> {
+    let Some(template) = template.filter(|t| !t.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if template.len() > CUSTOM_SETTINGS_MAX {
+        return Err(format!(
+            "custom settings longer than {CUSTOM_SETTINGS_MAX} bytes"
+        ));
+    }
+    vendors::check_custom(template).map_err(|e| format!("custom settings: {e}"))?;
+    Ok(Some(template.to_string()))
 }
 
 async fn check_lines(db: &sea_orm::DatabaseConnection, lines: &[i64]) -> Result<(), Response> {
@@ -301,7 +366,9 @@ async fn create_device(
         model: Set(input.model),
         label: Set(input.label),
         lines: Set(json!(input.lines)),
-        blf: Set(input.blf.map(|b| json!(b))),
+        blf: Set(None),
+        key_layout: Set(input.keys.map(|k| json!(k))),
+        custom_settings: Set(input.custom_settings),
         secret_hash: Set(None),
         // A new device may set up right away.
         armed_until: Set(Some(now + window)),
@@ -377,7 +444,10 @@ async fn update_device(
     active.model = Set(input.model);
     active.label = Set(input.label);
     active.lines = Set(json!(input.lines));
-    active.blf = Set(input.blf.map(|b| json!(b)));
+    // The key layout supersedes the older BLF list.
+    active.blf = Set(None);
+    active.key_layout = Set(input.keys.map(|k| json!(k)));
+    active.custom_settings = Set(input.custom_settings);
     active.updated_at = Set(now);
     let device = match active.update(&txn).await {
         Ok(d) => d,
@@ -461,4 +531,189 @@ async fn disarm_device(
         return resp;
     }
     set_window(&state, id, false, &user.username).await
+}
+
+#[derive(Debug, Deserialize)]
+struct NotifyPayload {
+    action: super::PhoneAction,
+}
+
+/// Make a phone fetch its configuration again or restart, through a SIP
+/// `check-sync` NOTIFY to the registration of its first line.
+async fn notify_device(
+    State(state): State<Arc<ConsoleState>>,
+    AuthRequired(user): AuthRequired,
+    Path(id): Path<i64>,
+    Json(payload): Json<NotifyPayload>,
+) -> Response {
+    if let Err(resp) = state.require_permission(&user, "extensions", "write").await {
+        return resp;
+    }
+    let Some(app) = state.app_state() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "SIP server not available");
+    };
+    let db = state.db();
+    let device = match Entity::find_by_id(id).one(db).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "device not found"),
+        Err(e) => return server_error(e),
+    };
+    let Some(line_id) = device.line_ids().first().copied() else {
+        return json_error(StatusCode::BAD_REQUEST, "device has no line");
+    };
+    let extension = match extension::Entity::find_by_id(line_id).one(db).await {
+        Ok(Some(ext)) => ext.extension,
+        Ok(None) => return json_error(StatusCode::BAD_REQUEST, "unknown extension"),
+        Err(e) => return server_error(e),
+    };
+    let server = app.sip_server().inner.clone();
+    let outcome = match super::notify_phone(&server, &extension, payload.action).await {
+        Ok(outcome) => outcome,
+        Err(e) => return server_error(e),
+    };
+    tracing::info!(
+        mac = device.mac,
+        extension,
+        action = ?payload.action,
+        ?outcome,
+        user = user.username,
+        "provisioning: check-sync sent"
+    );
+    let (name, status) = match outcome {
+        super::NotifyOutcome::Accepted => ("accepted", None),
+        super::NotifyOutcome::Refused(code) => ("refused", Some(code)),
+        super::NotifyOutcome::NotRegistered => ("not_registered", None),
+        super::NotifyOutcome::NoAnswer => ("no_answer", None),
+    };
+    Json(json!({ "outcome": name, "status": status })).into_response()
+}
+
+/// The configuration the device would get, with every password masked.
+async fn preview_device(
+    State(state): State<Arc<ConsoleState>>,
+    headers: HeaderMap,
+    AuthRequired(user): AuthRequired,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(resp) = state.require_permission(&user, "extensions", "read").await {
+        return resp;
+    }
+    let Some(app) = state.app_state() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "not available");
+    };
+    let device = match Entity::find_by_id(id).one(state.db()).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "device not found"),
+        Err(e) => return server_error(e),
+    };
+    let Some(vendor) = Vendor::from_id(&device.vendor) else {
+        return json_error(StatusCode::BAD_REQUEST, "unknown vendor");
+    };
+    let (host, port) = super::request_host(&headers).unwrap_or(("pbx".to_string(), None));
+    let origin = super::Origin {
+        host,
+        port,
+        secure: false,
+    };
+    let ctx = super::Ctx::for_state(app);
+    let mut data = match super::build_render_data(&ctx, &device, vendor, &origin, None).await {
+        Ok(data) => data,
+        Err(e) => return server_error(e),
+    };
+    const MASK: &str = "********";
+    for line in &mut data.lines {
+        line.password = MASK.to_string();
+    }
+    if let Some(pb) = &mut data.phonebook {
+        pb.password = MASK.to_string();
+    }
+    match super::render_data(&ctx, &device, &data).await {
+        Ok(rendered) => Json(json!({
+            "body": rendered.body,
+            "custom_errors": rendered.custom_errors,
+        }))
+        .into_response(),
+        Err(e) => server_error(e),
+    }
+}
+
+async fn list_vendor_settings(
+    State(state): State<Arc<ConsoleState>>,
+    AuthRequired(user): AuthRequired,
+) -> Response {
+    if let Err(resp) = state.require_permission(&user, "extensions", "read").await {
+        return resp;
+    }
+    match vendor_settings::Entity::find().all(state.db()).await {
+        Ok(rows) => Json(json!({
+            "settings": rows
+                .into_iter()
+                .map(|row| (row.vendor, row.custom_settings))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        }))
+        .into_response(),
+        Err(e) => server_error(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct VendorSettingsPayload {
+    custom_settings: Option<String>,
+}
+
+/// Store the settings added to every device of a vendor; empty removes them.
+async fn save_vendor_settings(
+    State(state): State<Arc<ConsoleState>>,
+    AuthRequired(user): AuthRequired,
+    Path(vendor): Path<String>,
+    Json(payload): Json<VendorSettingsPayload>,
+) -> Response {
+    if let Err(resp) = state.require_permission(&user, "extensions", "write").await {
+        return resp;
+    }
+    let Some(vendor) = Vendor::from_id(&vendor) else {
+        return json_error(StatusCode::NOT_FOUND, "unknown vendor");
+    };
+    let template = match validate_custom(payload.custom_settings.as_deref()) {
+        Ok(t) => t,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let db = state.db();
+    let id = vendor.id().to_string();
+    let result = match template {
+        None => vendor_settings::Entity::delete_by_id(id)
+            .exec(db)
+            .await
+            .map(|_| ()),
+        Some(template) => {
+            let row = vendor_settings::ActiveModel {
+                vendor: Set(id),
+                custom_settings: Set(template),
+                updated_at: Set(chrono::Utc::now()),
+            };
+            vendor_settings::Entity::insert(row)
+                .on_conflict(
+                    sea_orm::sea_query::OnConflict::column(vendor_settings::Column::Vendor)
+                        .update_columns([
+                            vendor_settings::Column::CustomSettings,
+                            vendor_settings::Column::UpdatedAt,
+                        ])
+                        .to_owned(),
+                )
+                .exec(db)
+                .await
+                .map(|_| ())
+        }
+    };
+    match result {
+        Ok(()) => {
+            tracing::info!(
+                vendor = vendor.id(),
+                user = user.username,
+                "provisioning vendor settings saved"
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => server_error(e),
+    }
 }

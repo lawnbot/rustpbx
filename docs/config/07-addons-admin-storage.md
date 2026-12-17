@@ -197,7 +197,7 @@ allowed_ips = ["192.168.10.0/24"]
 # time_zone_name = "Germany(Berlin)"
 # ntp_server = "pool.ntp.org"
 # language = "German"
-# BLF keys without a per-device list: colleagues of the first line's
+# BLF keys without a per-device key layout: colleagues of the first line's
 # departments, at most blf_max.
 # blf_auto_department = true
 # blf_max = 10
@@ -215,6 +215,44 @@ allowed_ips = ["192.168.10.0/24"]
 
 The `<mac>.boot` file sets `overwrite_mode = 1`: a key or setting removed
 in the console (e.g. a BLF key) returns to the factory default on the phone.
+
+### Keys, custom settings and remote reload
+
+**Keys per device.** By default a device gets BLF keys for the colleagues
+of its first line's departments. Untick *Automatic BLF keys* in the device
+dialog to set the keys yourself, in order: `BLF` (extension), `Speed dial`
+(number), `Do not disturb` or `Unused`. An empty label takes the
+extension's name or the number. On Yealink the keys follow the line keys;
+Snom gets them as function keys. Grandstream and Fanvil keys are not
+written.
+
+**Custom settings** add vendor-specific settings without replacing the
+built-in template: one block for every device of a vendor (section at the
+bottom of the page) and one per device (device dialog), applied in that
+order. They are written in the phone's own format and are minijinja
+templates with the same values as a template override (`mac`, `lines`,
+`keys`, `sip_host`, ...); every printed value is escaped for the format, so
+a name cannot add settings.
+
+* Yealink: a `key = value` line replaces the generated line of the same
+  key, e.g. `lang.gui = English` or `static.security.user_password =
+  user:<password>`.
+* Snom: inserted before `</settings>`; wrap settings in `<phone-settings>`
+  or `<functionKeys>`.
+* Grandstream: P-values inserted before `</config>`.
+* Fanvil: inserted before `<<END OF FILE>>`.
+
+A syntax error is refused when saving. A template that fails while a phone
+fetches its configuration is left out and logged; the phone still gets
+the rest. **Preview** shows the configuration a device gets, with
+passwords masked.
+
+**Reload / Restart** send the phone a SIP `NOTIFY` with `Event: check-sync`
+(`reboot=false` or `reboot=true`) to the registration of its first line.
+Whether a phone restarts on `reboot=false` is its own setting (Yealink:
+`sip.notify_reboot_enable`, which a custom setting can set). The console
+reports whether the phone accepted, refused, did not answer or is not
+registered.
 
 ### Security
 
