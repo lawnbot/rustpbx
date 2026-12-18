@@ -1718,6 +1718,32 @@ impl PresenceModule {
         }
     }
 
+    /// The subscription dialog of a SUBSCRIBE: a new one, or the known one
+    /// for a refresh. A refresh for a subscription this server does not know
+    /// (e.g. after a restart) is answered with the dialog layer's status,
+    /// `481`, and `None` is returned: the subscriber then starts a new
+    /// subscription at once (RFC 6665 §4.1.2.2) instead of keeping a dead one
+    /// until it expires, which a `500` would make it do.
+    async fn server_subscription(
+        &self,
+        tx: &mut Transaction,
+        state_tx: rsipstack::dialog::dialog::DialogStateSender,
+    ) -> Result<Option<rsipstack::dialog::subscription::ServerSubscriptionDialog>> {
+        match self
+            .server
+            .dialog_layer
+            .get_or_create_server_subscription(tx, state_tx, None, None)
+        {
+            Ok(dialog) => Ok(Some(dialog)),
+            Err(rsipstack::Error::DialogError(reason, id, status)) => {
+                debug!(dialog_id = %id, %status, reason, "SUBSCRIBE for an unknown subscription");
+                tx.reply(status).await.ok();
+                Ok(None)
+            }
+            Err(e) => Err(anyhow!("{:?}", e)),
+        }
+    }
+
     async fn handle_subscribe(
         &self,
         tx: &mut Transaction,
@@ -1750,11 +1776,9 @@ impl PresenceModule {
             .min(max_expires);
 
         let (state_tx, state_rx) = tokio::sync::mpsc::unbounded_channel();
-        let dialog = self
-            .server
-            .dialog_layer
-            .get_or_create_server_subscription(tx, state_tx, None, None)
-            .map_err(|e| anyhow!("{:?}", e))?;
+        let Some(dialog) = self.server_subscription(tx, state_tx).await? else {
+            return Ok(());
+        };
 
         let dialog_id = dialog.id().clone();
         if matches!(dialog.state(), DialogState::Calling(_)) {
@@ -2255,11 +2279,9 @@ impl PresenceModule {
             .and_then(afe::parse_request);
 
         let (state_tx, state_rx) = tokio::sync::mpsc::unbounded_channel();
-        let dialog = self
-            .server
-            .dialog_layer
-            .get_or_create_server_subscription(tx, state_tx, None, None)
-            .map_err(|e| anyhow!("{:?}", e))?;
+        let Some(dialog) = self.server_subscription(tx, state_tx).await? else {
+            return Ok(());
+        };
         let dialog_id = dialog.id().clone();
         let expires_header = || rsipstack::sip::Header::Expires(expires.into());
         if matches!(dialog.state(), DialogState::Calling(_)) {
@@ -2496,11 +2518,9 @@ impl PresenceModule {
             .min(max_expires);
 
         let (state_tx, state_rx) = tokio::sync::mpsc::unbounded_channel();
-        let dialog = self
-            .server
-            .dialog_layer
-            .get_or_create_server_subscription(tx, state_tx, None, None)
-            .map_err(|e| anyhow!("{:?}", e))?;
+        let Some(dialog) = self.server_subscription(tx, state_tx).await? else {
+            return Ok(());
+        };
 
         let dialog_id = dialog.id().clone();
         if matches!(dialog.state(), DialogState::Calling(_)) {
@@ -2632,11 +2652,9 @@ impl PresenceModule {
             .min(max_expires);
 
         let (state_tx, state_rx) = tokio::sync::mpsc::unbounded_channel();
-        let dialog = self
-            .server
-            .dialog_layer
-            .get_or_create_server_subscription(tx, state_tx, None, None)
-            .map_err(|e| anyhow!("{:?}", e))?;
+        let Some(dialog) = self.server_subscription(tx, state_tx).await? else {
+            return Ok(());
+        };
         let dialog_id = dialog.id().clone();
         let events = self.manager.dialog_events().clone();
         let is_new = matches!(dialog.state(), DialogState::Calling(_));
