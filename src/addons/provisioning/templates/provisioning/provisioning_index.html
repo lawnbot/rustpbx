@@ -123,11 +123,11 @@
                         <label class="block text-sm">
                             <span class="font-semibold text-slate-700">{{ "provisioning.field_mac" | t }}</span>
                             <input type="text" x-model="form.mac" placeholder="80:5e:c0:12:34:56"
-                                class="mt-1 w-full rounded-lg border-slate-300 font-mono text-sm">
+                                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 font-mono text-sm">
                         </label>
                         <label class="block text-sm">
                             <span class="font-semibold text-slate-700">{{ "provisioning.field_vendor" | t }}</span>
-                            <select x-model="form.vendor" class="mt-1 w-full rounded-lg border-slate-300 text-sm">
+                            <select x-model="form.vendor" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm">
                                 <template x-for="v in vendors" :key="v.id">
                                     <option :value="v.id" :selected="v.id === form.vendor"
                                         x-text="vendorName(v.id) + (v.tested ? '' : ' (' + tr('untested') + ')')"></option>
@@ -137,11 +137,11 @@
                         <label class="block text-sm">
                             <span class="font-semibold text-slate-700">{{ "provisioning.field_model" | t }}</span>
                             <input type="text" x-model="form.model" placeholder="AX83H"
-                                class="mt-1 w-full rounded-lg border-slate-300 text-sm">
+                                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm">
                         </label>
                         <label class="block text-sm">
                             <span class="font-semibold text-slate-700">{{ "provisioning.field_label" | t }}</span>
-                            <input type="text" x-model="form.label" class="mt-1 w-full rounded-lg border-slate-300 text-sm">
+                            <input type="text" x-model="form.label" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm">
                         </label>
                     </div>
 
@@ -153,7 +153,7 @@
                         <template x-for="(line, i) in form.lines" :key="i">
                             <div class="flex items-center gap-2">
                                 <span class="w-6 text-xs text-slate-400" x-text="i + 1"></span>
-                                <select x-model.number="form.lines[i]" class="flex-1 rounded-lg border-slate-300 text-sm">
+                                <select x-model.number="form.lines[i]" class="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm">
                                     <option value="">—</option>
                                     <template x-for="e in extensions" :key="e.id">
                                         <option :value="e.id" :selected="e.id === form.lines[i]" x-text="extText(e)"></option>
@@ -178,7 +178,7 @@
                             <template x-for="(k, i) in form.keys" :key="i">
                                 <div class="flex items-center gap-2">
                                     <span class="w-6 text-xs text-slate-400" x-text="i + 1"></span>
-                                    <select x-model="k.kind" class="w-36 rounded-lg border-slate-300 text-sm">
+                                    <select x-model="k.kind" class="w-36 rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm">
                                         <option value="blf">{{ "provisioning.key_blf" | t }}</option>
                                         <option value="speed_dial">{{ "provisioning.key_speed_dial" | t }}</option>
                                         <option value="dnd">{{ "provisioning.key_dnd" | t }}</option>
@@ -186,9 +186,9 @@
                                     </select>
                                     <input type="text" x-model="k.value" :disabled="k.kind === 'dnd' || k.kind === 'none'"
                                         :placeholder="k.kind === 'blf' ? tr('key_value_blf') : (k.kind === 'speed_dial' ? tr('key_value_number') : '')"
-                                        class="w-32 rounded-lg border-slate-300 font-mono text-sm disabled:bg-slate-50">
+                                        class="w-32 rounded-lg border border-slate-300 px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 font-mono text-sm disabled:bg-slate-50">
                                     <input type="text" x-model="k.label" :disabled="k.kind === 'none'" :placeholder="tr('key_label_auto')"
-                                        class="flex-1 rounded-lg border-slate-300 text-sm disabled:bg-slate-50">
+                                        class="flex-1 rounded-lg border border-slate-300 px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm disabled:bg-slate-50">
                                     <button type="button" @click="moveKey(i, -1)" :disabled="i === 0"
                                         class="rounded px-1 text-slate-400 hover:text-slate-700 disabled:opacity-30">↑</button>
                                     <button type="button" @click="moveKey(i, 1)" :disabled="i === form.keys.length - 1"
@@ -207,7 +207,7 @@
                         <p class="text-xs text-slate-500">{{ "provisioning.custom_desc" | t }}</p>
                         <textarea x-model="form.custom" rows="4" spellcheck="false"
                             :placeholder="customPlaceholder(form.vendor)"
-                            class="w-full rounded-lg border-slate-300 font-mono text-xs"></textarea>
+                            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 font-mono text-xs"></textarea>
                     </div>
 
                     <p x-show="!form.id" class="rounded-lg bg-sky-50 p-3 text-xs text-sky-800"
@@ -256,13 +256,13 @@
                 <p class="text-xs text-slate-500">{{ "provisioning.custom_vendor_desc" | t }}</p>
             </div>
             <select x-model="vendorEdit" @change="vendorText = vendorSettings[vendorEdit] || ''"
-                class="rounded-lg border-slate-300 text-sm">
+                class="rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm">
                 <template x-for="v in vendors" :key="v.id">
                     <option :value="v.id" :selected="v.id === vendorEdit" x-text="vendorName(v.id)"></option>
                 </template>
             </select>
             <textarea x-model="vendorText" rows="6" spellcheck="false" :placeholder="customPlaceholder(vendorEdit)"
-                class="w-full rounded-lg border-slate-300 font-mono text-xs"></textarea>
+                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 font-mono text-xs"></textarea>
             <template x-if="vendorError">
                 <div class="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" x-text="vendorError"></div>
             </template>
