@@ -136,8 +136,30 @@ async fn list_devices(
             "has_password": has_sip_password(&state, e).await,
         }));
     }
+    let app = state.app_state();
+    let mut device_list = Vec::with_capacity(devices.len());
+    for device in &devices {
+        let mut value = device_json(device, now);
+        let line = device
+            .line_ids()
+            .first()
+            .and_then(|id| extensions.iter().find(|e| e.id == *id));
+        if let (Some(app), Some(line), Some(vendor)) = (&app, line, Vendor::from_id(&device.vendor))
+        {
+            value["registered_ip"] = json!(
+                super::registered_ip(
+                    &app.sip_server().inner,
+                    &line.extension,
+                    vendor,
+                    device.last_user_agent.as_deref(),
+                )
+                .await
+            );
+        }
+        device_list.push(value);
+    }
     Json(json!({
-        "devices": devices.iter().map(|d| device_json(d, now)).collect::<Vec<_>>(),
+        "devices": device_list,
         "extensions": extension_list,
         "vendors": vendor_list(),
     }))
