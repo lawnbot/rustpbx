@@ -684,3 +684,36 @@ fn pickup_code_follows_the_pbx_prefix() {
         None
     );
 }
+
+#[test]
+fn device_ip_is_the_registration_of_the_phone_not_of_a_softphone() {
+    use rsipstack::transport::SipAddr;
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let binding = |ip: &str, agent: &str, age: u64| crate::call::Location {
+        destination: Some(SipAddr::from(
+            format!("{ip}:5060").parse::<SocketAddr>().unwrap(),
+        )),
+        user_agent: Some(agent.to_string()),
+        last_modified: now.checked_sub(Duration::from_secs(age)),
+        ..Default::default()
+    };
+    let fetch = Some("Yealink SIP-T73U 1.2.3.4 80:5e:c0:12:34:56");
+    let old = binding("192.0.2.10", "Yealink SIP-T73U 1.2.3.4", 50);
+    let new = binding("192.0.2.20", "Yealink SIP-T73U 1.2.3.4", 5);
+    let handset = binding("192.0.2.30", "Yealink AX83H 1.2.3.4", 1);
+    let softphone = binding("192.0.2.40", "Softphone 1.0", 0);
+
+    // The address just moved to wins over the binding about to expire.
+    let all = [old, new, handset, softphone.clone()];
+    assert_eq!(
+        device_ip(&all, Vendor::Yealink, fetch).as_deref(),
+        Some("192.0.2.20")
+    );
+    // Without a fetch yet: the latest registration of the vendor.
+    assert_eq!(
+        device_ip(&all, Vendor::Yealink, None).as_deref(),
+        Some("192.0.2.30")
+    );
+    assert_eq!(device_ip(&[softphone], Vendor::Yealink, fetch), None);
+}

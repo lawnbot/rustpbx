@@ -2,7 +2,8 @@
 //! phone as an out-of-dialog `NOTIFY` with `Event: check-sync`.
 
 use anyhow::Result;
-use rustpbx::addons::provisioning::{NotifyOutcome, PhoneAction, notify_phone};
+use rustpbx::addons::provisioning::vendors::Vendor;
+use rustpbx::addons::provisioning::{NotifyOutcome, PhoneAction, notify_phone, registered_ip};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 
@@ -44,6 +45,7 @@ impl Phone {
              CSeq: 1 REGISTER\r\n\
              Contact: <sip:{user}@{local}>\r\n\
              Expires: 300\r\n\
+             User-Agent: Yealink SIP-T73U 1.2.3.4\r\n\
              Authorization: Digest username=\"{user}\", realm=\"{realm}\", nonce=\"n\", \
              uri=\"{uri}\", response=\"{response}\", algorithm=MD5\r\n\
              Content-Length: 0\r\n\r\n",
@@ -146,6 +148,22 @@ async fn unregistered_phone_is_reported() -> Result<()> {
         notify_phone(&server.server_ref, "bob", PhoneAction::Reboot).await?,
         NotifyOutcome::NotRegistered
     );
+    server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_ip_comes_from_the_registration() -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
+    let server = E2eTestServer::start().await?;
+    let _phone = Phone::register(server.proxy_addr, "alice", "password123").await?;
+    let sip = &server.server_ref;
+    assert_eq!(
+        registered_ip(sip, "alice", Vendor::Yealink, None).await,
+        Some("127.0.0.1".to_string())
+    );
+    assert_eq!(registered_ip(sip, "alice", Vendor::Snom, None).await, None);
+    assert_eq!(registered_ip(sip, "bob", Vendor::Yealink, None).await, None);
     server.stop();
     Ok(())
 }

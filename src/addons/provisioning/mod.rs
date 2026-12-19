@@ -170,6 +170,53 @@ pub async fn notify_phone(
     })
 }
 
+/// The address a device is registered from as `extension`. Unlike the address
+/// of the last configuration fetch it follows an address change at once.
+/// `None` = no phone of this vendor is registered.
+pub async fn registered_ip(
+    server: &crate::proxy::server::SipServerInner,
+    extension: &str,
+    vendor: Vendor,
+    fetch_user_agent: Option<&str>,
+) -> Option<String> {
+    let realm = server.proxy_config.load().select_realm("");
+    for host in [realm.as_str(), "localhost"] {
+        let uri = crate::call::build_sip_uri(extension, host);
+        let Ok(uri) = uri.parse::<rsipstack::sip::Uri>() else {
+            continue;
+        };
+        let locations = server.locator.lookup(&uri).await.unwrap_or_default();
+        if let Some(ip) = device_ip(&locations, vendor, fetch_user_agent) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// The device's address among the registrations of its extension, which may
+/// include softphones: only a User-Agent naming the vendor counts. The one the
+/// device fetches its configuration with wins (Yealink appends the MAC there),
+/// then the latest registration.
+pub(crate) fn device_ip(
+    locations: &[crate::call::Location],
+    vendor: Vendor,
+    fetch_user_agent: Option<&str>,
+) -> Option<String> {
+    locations
+        .iter()
+        .filter_map(|location| {
+            let agent = location.user_agent.as_deref()?.trim();
+            if !agent.to_ascii_lowercase().contains(vendor.id()) {
+                return None;
+            }
+            let same = fetch_user_agent.is_some_and(|fetch| fetch.starts_with(agent));
+            let ip = location.destination.as_ref()?.addr.host.to_string();
+            Some(((same, location.last_modified), ip))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, ip)| ip)
+}
+
 /// Whether the PBX accepts feature-key sync (`[proxy.feature_codes]
 /// key_sync`). Read through serde so this addon does not depend on the
 /// feature-codes module; a build or config without it counts as off.

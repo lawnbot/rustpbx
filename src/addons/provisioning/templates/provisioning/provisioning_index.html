@@ -6,7 +6,7 @@
             vendors: {{ vendors | tojson }},
             fetchPath: {{ fetch_path | tojson }},
             windowMins: {{ setup_window_mins | tojson }}
-        })' x-init="load()">
+        })' x-init="load(); setInterval(() => refresh(), 10000)">
 
         <header class="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
             <div>
@@ -87,7 +87,11 @@
                             </td>
                             <td class="px-4 py-3 text-xs text-slate-500">
                                 <div x-text="d.last_fetch_at ? formatTime(d.last_fetch_at) : '—'"></div>
-                                <div class="font-mono" x-text="d.last_ip || ''"></div>
+                                <div class="flex items-center gap-1.5" x-show="d.registered_ip || d.last_ip"
+                                    :title="tr(d.registered_ip ? 'ip_registered' : 'ip_last_fetch')">
+                                    <span class="h-2 w-2 shrink-0 rounded-full" :class="d.registered_ip ? 'bg-emerald-500' : 'bg-slate-300'"></span>
+                                    <span class="font-mono" x-text="d.registered_ip || d.last_ip"></span>
+                                </div>
                                 <div class="max-w-[16rem] truncate" :title="d.last_user_agent" x-text="d.last_user_agent || ''"></div>
                             </td>
                             <td class="space-x-2 whitespace-nowrap px-4 py-3 text-right">
@@ -293,6 +297,7 @@
             devices: [],
             extensions: [],
             loading: true,
+            refreshing: false,
             error: null,
             form: null,
             formError: null,
@@ -345,6 +350,21 @@
                     this.error = this.tr('load_error') + ': ' + e.message;
                 } finally {
                     this.loading = false;
+                }
+            },
+            // Keeps addresses and fetch times current; leaves the form and the
+            // vendor settings being edited alone.
+            async refresh() {
+                if (document.hidden || this.loading || this.refreshing) return;
+                this.refreshing = true;
+                try {
+                    const data = await this.request(api, 'GET');
+                    this.devices = data.devices || [];
+                    if (!this.form) this.extensions = data.extensions || [];
+                } catch (e) {
+                    // The next round tries again.
+                } finally {
+                    this.refreshing = false;
                 }
             },
             openCreate() {
