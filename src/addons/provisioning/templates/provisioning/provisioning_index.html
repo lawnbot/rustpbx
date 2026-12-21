@@ -47,6 +47,7 @@
         </template>
 
         <div class="overflow-hidden rounded-xl bg-white shadow-sm ring-1 ring-black/5">
+            <div class="overflow-x-auto">
             <table class="min-w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
                     <tr>
@@ -80,10 +81,10 @@
                                 </template>
                             </td>
                             <td class="px-4 py-3">
-                                <span x-show="d.armed" class="rounded-full bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-700"
+                                <span x-show="d.armed" class="whitespace-nowrap rounded-full bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-700"
                                     x-text="tr('status_armed') + ' ' + formatTime(d.armed_until)"></span>
-                                <span x-show="!d.armed && d.has_secret" class="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-700">{{ "provisioning.status_ready" | t }}</span>
-                                <span x-show="!d.armed && !d.has_secret" class="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-600">{{ "provisioning.status_closed" | t }}</span>
+                                <span x-show="!d.armed && d.has_secret" class="whitespace-nowrap rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-700">{{ "provisioning.status_ready" | t }}</span>
+                                <span x-show="!d.armed && !d.has_secret" class="whitespace-nowrap rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-600">{{ "provisioning.status_closed" | t }}</span>
                             </td>
                             <td class="px-4 py-3 text-xs text-slate-500">
                                 <div x-text="d.last_fetch_at ? formatTime(d.last_fetch_at) : '—'"></div>
@@ -115,6 +116,7 @@
                     </template>
                 </tbody>
             </table>
+            </div>
         </div>
 
         <!-- Create / edit dialog -->
