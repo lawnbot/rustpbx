@@ -248,7 +248,7 @@ mod tests {
     #[tokio::test]
     async fn default_numbers_match_exactly() {
         let numbers = default_cfg().unwrap().numbers;
-        assert_eq!(numbers, ["110", "119", "120", "122", "911", "999"]);
+        assert_eq!(numbers, ["110", "112", "119", "120", "122", "911", "999"]);
 
         for number in &numbers {
             assert_eq!(

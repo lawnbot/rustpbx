@@ -119,6 +119,53 @@ dest = "provider-trunk" # Name of a defined trunk
 select = "sequential"
 ```
 
+### Outside Line Prefix and Emergency Calls
+If callers dial a prefix for an outside line (here `0`), strip it in the route.
+This example is for numbering plans that already use an emergency number as an
+extension: `112` rings extension 112, and only `0112` reaches the emergency
+service. Otherwise, match `^0?(110|112)$` so that both `112` and `0112` reach
+the emergency service.
+
+```toml
+# Emergency calls need the outside line prefix: 0110 / 0112 -> 110 / 112
+[[proxy.routes]]
+name = "emergency"
+priority = 1000
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^0(110|112)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+
+# All other outside calls
+[[proxy.routes]]
+name = "outside-line"
+priority = 10
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^0(.+)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+```
+
+| Dialled | Result |
+|---------|--------|
+| `0112` | route `emergency`, the trunk gets `112` |
+| `112` | no route: extension 112, or rejected if it does not exist |
+| `003023125112` | route `outside-line`, the trunk gets `03023125112` |
+
+Notes:
+- Leave `[proxy.emergency]` unset with these routes. It sends the bare numbers
+  in its list to `emergency_trunk`, even if an extension has the same number.
+- Without an outside line prefix, match `^(110|112)$` instead.
+- Keep the `emergency` priority above every other route, including `reject`
+  routes.
+- A trunk at its `max_calls` or `max_cps` limit also rejects emergency calls.
+  Point the `emergency` route to a separate trunk entry without limits.
+- Agree a test call with your provider before relying on these routes.
+
+The example is for Germany. Other countries need other numbers.
+
 ### Queue Route
 Send traffic to a call queue.
 

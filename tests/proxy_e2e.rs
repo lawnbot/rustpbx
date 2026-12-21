@@ -28,6 +28,9 @@ mod test_diversion_e2e;
 #[path = "proxy_e2e/test_emergency_e2e.rs"]
 mod test_emergency_e2e;
 
+#[path = "proxy_e2e/test_emergency_routes_e2e.rs"]
+mod test_emergency_routes_e2e;
+
 #[path = "proxy_e2e/test_inbound_refer.rs"]
 mod test_inbound_refer;
 

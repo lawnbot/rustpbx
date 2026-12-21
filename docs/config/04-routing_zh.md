@@ -116,6 +116,47 @@ dest = "provider-trunk" # Name of a defined trunk
 select = "sequential"
 ```
 
+### 外线前缀与紧急呼叫
+
+如果拨打外线需要先拨前缀（此处为 `0`），请在路由中去掉该前缀。本示例适用于已将紧急号码用作分机号的号码计划：拨 `112` 呼叫分机 112，只有拨 `0112` 才能呼叫紧急服务。否则请改为匹配 `^0?(110|112)$`，这样拨 `112` 和 `0112` 都能呼叫紧急服务。
+
+```toml
+# Emergency calls need the outside line prefix: 0110 / 0112 -> 110 / 112
+[[proxy.routes]]
+name = "emergency"
+priority = 1000
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^0(110|112)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+
+# All other outside calls
+[[proxy.routes]]
+name = "outside-line"
+priority = 10
+dest = "pstn-trunk"
+[proxy.routes.match]
+"to.user" = "^0(.+)$"
+[proxy.routes.rewrite]
+"to.user" = "{1}"
+```
+
+| 拨号 | 结果 |
+|------|------|
+| `0112` | 匹配路由 `emergency`，中继收到 `112` |
+| `112` | 不匹配路由：呼叫分机 112，分机不存在时拒绝 |
+| `003023125112` | 匹配路由 `outside-line`，中继收到 `03023125112` |
+
+说明：
+- 使用这些路由时不要配置 `[proxy.emergency]`。它会把列表中的号码直接送往 `emergency_trunk`，即使存在同号分机。
+- 没有外线前缀时，改为匹配 `^(110|112)$`。
+- `emergency` 的优先级必须高于所有其他路由，包括 `reject` 路由。
+- 中继达到 `max_calls` 或 `max_cps` 上限时，紧急呼叫同样会被拒绝。请让 `emergency` 路由指向一个不设上限的独立中继。
+- 正式使用前，请与运营商约定进行测试呼叫。
+
+本示例适用于德国。其他国家使用不同的号码。
+
 ### 队列路由
 
 将呼叫送入队列。
