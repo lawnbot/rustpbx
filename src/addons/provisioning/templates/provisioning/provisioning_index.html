@@ -1,0 +1,497 @@
+{% extends "console/layout.html" %}
+{% block title %}{{ "provisioning.title" | t }} · {{ site_name | default('RustPBX') }}{% endblock %}
+{% block content %}
+<div class="p-6">
+    <div class="mx-auto max-w-7xl space-y-6" x-data='provisioningPage({
+            vendors: {{ vendors | tojson }},
+            fetchPath: {{ fetch_path | tojson }},
+            windowMins: {{ setup_window_mins | tojson }}
+        })' x-init="load(); setInterval(() => refresh(), 10000)">
+
+        <header class="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+            <div>
+                <p class="text-[11px] font-semibold uppercase tracking-wide text-sky-600">{{ "provisioning.subtitle" | t }}</p>
+                <h1 class="text-2xl font-semibold text-slate-900">{{ "provisioning.title" | t }}</h1>
+                <p class="text-sm text-slate-500">{{ "provisioning.subtitle_desc" | t }}</p>
+            </div>
+            <button type="button" @click="openCreate()"
+                class="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-sky-500">
+                {{ "provisioning.add_device" | t }}
+            </button>
+        </header>
+
+        {% if not acl_configured %}
+        <div class="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+            {{ "provisioning.acl_missing" | t }}
+        </div>
+        {% endif %}
+
+        <template x-if="missingPassword().length">
+            <div class="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+                <span>{{ "provisioning.no_password_warning" | t }}</span>
+                <span class="font-semibold" x-text="missingPassword().map(e => e.extension).join(', ')"></span>
+            </div>
+        </template>
+
+        <div class="rounded-xl bg-white p-4 text-sm text-slate-600 shadow-sm ring-1 ring-black/5">
+            <span>{{ "provisioning.fetch_url_hint" | t }}</span>
+            <code class="ml-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs"
+                x-text="location.origin + fetchPath + '/<vendor>/'"></code>
+        </div>
+
+        <template x-if="error">
+            <div class="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" x-text="error"></div>
+        </template>
+        <template x-if="notice">
+            <div class="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800" x-text="notice"></div>
+        </template>
+
+        <div class="overflow-hidden rounded-xl bg-white shadow-sm ring-1 ring-black/5">
+            <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    <tr>
+                        <th class="px-4 py-3">{{ "provisioning.col_device" | t }}</th>
+                        <th class="px-4 py-3">{{ "provisioning.col_lines" | t }}</th>
+                        <th class="px-4 py-3">{{ "provisioning.col_status" | t }}</th>
+                        <th class="px-4 py-3">{{ "provisioning.col_last_fetch" | t }}</th>
+                        <th class="px-4 py-3 text-right"></th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    <template x-if="!loading && devices.length === 0">
+                        <tr><td colspan="5" class="px-4 py-8 text-center text-slate-400">{{ "provisioning.empty" | t }}</td></tr>
+                    </template>
+                    <template x-for="d in devices" :key="d.id">
+                        <tr>
+                            <td class="px-4 py-3">
+                                <div class="font-semibold text-slate-900" x-text="d.label || formatMac(d.mac)"></div>
+                                <div class="font-mono text-xs text-slate-500" x-text="formatMac(d.mac)"></div>
+                                <div class="text-xs text-slate-500">
+                                    <span x-text="vendorName(d.vendor)"></span>
+                                    <span x-show="d.model" x-text="' · ' + d.model"></span>
+                                    <span x-show="!vendorTested(d.vendor)"
+                                        class="ml-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">{{ "provisioning.untested" | t }}</span>
+                                </div>
+                            </td>
+                            <td class="px-4 py-3">
+                                <template x-for="(id, i) in d.line_ids" :key="id">
+                                    <div class="text-xs"><span class="text-slate-400" x-text="(i + 1) + ': '"></span><span x-text="extLabel(id)"></span><span x-show="lacksPassword(id)" :title="tr('no_password_hint')"
+                                        class="ml-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">{{ "provisioning.no_password" | t }}</span></div>
+                                </template>
+                            </td>
+                            <td class="px-4 py-3">
+                                <span x-show="d.armed" class="whitespace-nowrap rounded-full bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-700"
+                                    x-text="tr('status_armed') + ' ' + formatTime(d.armed_until)"></span>
+                                <span x-show="!d.armed && d.has_secret" class="whitespace-nowrap rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-700">{{ "provisioning.status_ready" | t }}</span>
+                                <span x-show="!d.armed && !d.has_secret" class="whitespace-nowrap rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-600">{{ "provisioning.status_closed" | t }}</span>
+                            </td>
+                            <td class="px-4 py-3 text-xs text-slate-500">
+                                <div x-text="d.last_fetch_at ? formatTime(d.last_fetch_at) : '—'"></div>
+                                <div class="flex items-center gap-1.5" x-show="d.registered_ip || d.last_ip"
+                                    :title="tr(d.registered_ip ? 'ip_registered' : 'ip_last_fetch')">
+                                    <span class="h-2 w-2 shrink-0 rounded-full" :class="d.registered_ip ? 'bg-emerald-500' : 'bg-slate-300'"></span>
+                                    <span class="font-mono" x-text="d.registered_ip || d.last_ip"></span>
+                                </div>
+                                <div class="max-w-[16rem] truncate" :title="d.last_user_agent" x-text="d.last_user_agent || ''"></div>
+                            </td>
+                            <td class="space-x-2 whitespace-nowrap px-4 py-3 text-right">
+                                <button type="button" @click="notifyPhone(d, 'resync')" :disabled="busy === d.id"
+                                    :title="tr('resync_hint')"
+                                    class="rounded-lg border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50">{{ "provisioning.resync" | t }}</button>
+                                <button type="button" @click="notifyPhone(d, 'reboot')" :disabled="busy === d.id"
+                                    class="rounded-lg border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50">{{ "provisioning.reboot" | t }}</button>
+                                <button type="button" @click="openPreview(d)"
+                                    class="rounded-lg border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50">{{ "provisioning.preview" | t }}</button>
+                                <button type="button" x-show="!d.armed" @click="arm(d, true)"
+                                    class="rounded-lg border border-sky-200 px-3 py-1 text-xs font-semibold text-sky-700 hover:bg-sky-50">{{ "provisioning.allow_setup" | t }}</button>
+                                <button type="button" x-show="d.armed" @click="arm(d, false)"
+                                    class="rounded-lg border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50">{{ "provisioning.close_setup" | t }}</button>
+                                <button type="button" @click="openEdit(d)"
+                                    class="rounded-lg border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50">{{ "provisioning.edit" | t }}</button>
+                                <button type="button" @click="remove(d)"
+                                    class="rounded-lg border border-rose-200 px-3 py-1 text-xs font-semibold text-rose-600 hover:bg-rose-50">{{ "provisioning.delete" | t }}</button>
+                            </td>
+                        </tr>
+                    </template>
+                </tbody>
+            </table>
+            </div>
+        </div>
+
+        <!-- Create / edit dialog -->
+        <div x-show="form" x-cloak class="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4">
+            <template x-if="form">
+                <div class="max-h-[90vh] w-full max-w-3xl space-y-4 overflow-y-auto rounded-xl bg-white p-6 shadow-xl" @keydown.escape.window="form = null">
+                    <h2 class="text-lg font-semibold text-slate-900"
+                        x-text="form.id ? tr('edit_device') : tr('add_device')"></h2>
+                    <div class="grid gap-4 sm:grid-cols-2">
+                        <label class="block text-sm">
+                            <span class="font-semibold text-slate-700">{{ "provisioning.field_mac" | t }}</span>
+                            <input type="text" x-model="form.mac" placeholder="80:5e:c0:12:34:56"
+                                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 font-mono text-sm">
+                            <span class="mt-1 block text-xs text-slate-500">{{ "provisioning.field_mac_hint" | t }}</span>
+                        </label>
+                        <label class="block text-sm">
+                            <span class="font-semibold text-slate-700">{{ "provisioning.field_vendor" | t }}</span>
+                            <select x-model="form.vendor" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm">
+                                <template x-for="v in vendors" :key="v.id">
+                                    <option :value="v.id" :selected="v.id === form.vendor"
+                                        x-text="vendorName(v.id) + (v.tested ? '' : ' (' + tr('untested') + ')')"></option>
+                                </template>
+                            </select>
+                        </label>
+                        <label class="block text-sm">
+                            <span class="font-semibold text-slate-700">{{ "provisioning.field_model" | t }}</span>
+                            <input type="text" x-model="form.model" placeholder="AX83H"
+                                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm">
+                        </label>
+                        <label class="block text-sm">
+                            <span class="font-semibold text-slate-700">{{ "provisioning.field_label" | t }}</span>
+                            <input type="text" x-model="form.label" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm">
+                        </label>
+                    </div>
+
+                    <div class="space-y-2">
+                        <div class="text-sm font-semibold text-slate-700">
+                            {{ "provisioning.field_lines" | t }}
+                            <span class="font-normal text-slate-400" x-text="'(max. ' + maxLines(form.vendor) + ')'"></span>
+                        </div>
+                        <template x-for="(line, i) in form.lines" :key="i">
+                            <div class="flex items-center gap-2">
+                                <span class="w-6 text-xs text-slate-400" x-text="i + 1"></span>
+                                <select x-model.number="form.lines[i]" class="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm">
+                                    <option value="">—</option>
+                                    <template x-for="e in extensions" :key="e.id">
+                                        <option :value="e.id" :selected="e.id === form.lines[i]" x-text="extText(e)"></option>
+                                    </template>
+                                </select>
+                                <button type="button" @click="form.lines.splice(i, 1)"
+                                    class="rounded px-2 text-slate-400 hover:text-rose-600">×</button>
+                            </div>
+                        </template>
+                        <button type="button" x-show="form.lines.length < maxLines(form.vendor)" @click="form.lines.push('')"
+                            class="text-xs font-semibold text-sky-700 hover:underline">{{ "provisioning.add_line" | t }}</button>
+                    </div>
+
+                    <div class="space-y-2">
+                        <label class="flex items-center gap-2 text-sm">
+                            <input type="checkbox" x-model="form.keysAuto" class="rounded border-slate-300 text-sky-600">
+                            <span class="font-semibold text-slate-700">{{ "provisioning.field_blf_auto" | t }}</span>
+                        </label>
+                        <p class="text-xs text-slate-500">{{ "provisioning.field_blf_auto_desc" | t }}</p>
+                        <div x-show="!form.keysAuto" class="space-y-2">
+                            <p class="text-xs text-slate-500">{{ "provisioning.keys_desc" | t }}</p>
+                            <ul class="space-y-1 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+                                <li><span class="font-semibold text-slate-700">{{ "provisioning.key_blf" | t }}:</span> {{ "provisioning.key_blf_help" | t }}</li>
+                                <li><span class="font-semibold text-slate-700">{{ "provisioning.key_speed_dial" | t }}:</span> {{ "provisioning.key_speed_dial_help" | t }}</li>
+                                <li><span class="font-semibold text-slate-700">{{ "provisioning.key_dnd" | t }}:</span> {{ "provisioning.key_dnd_help" | t }}</li>
+                                <li><span class="font-semibold text-slate-700">{{ "provisioning.key_none" | t }}:</span> {{ "provisioning.key_none_help" | t }}</li>
+                            </ul>
+                            <template x-for="(k, i) in form.keys" :key="i">
+                                <div class="flex items-center gap-2">
+                                    <span class="w-6 text-xs text-slate-400" x-text="i + 1"></span>
+                                    <select x-model="k.kind" class="w-36 rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm">
+                                        <option value="blf">{{ "provisioning.key_blf" | t }}</option>
+                                        <option value="speed_dial">{{ "provisioning.key_speed_dial" | t }}</option>
+                                        <option value="dnd">{{ "provisioning.key_dnd" | t }}</option>
+                                        <option value="none">{{ "provisioning.key_none" | t }}</option>
+                                    </select>
+                                    <div class="min-w-0 flex-1 space-y-1">
+                                        <select :disabled="!keyHasNumber(k)" @change="pickKeyNumber(k, $event.target.value)" :aria-label="keyNumberLabel(k)"
+                                            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm disabled:bg-slate-50">
+                                            <option value="" :selected="!keyHasNumber(k) || (!k.manual && !k.value)" x-text="keyHasNumber(k) ? '— ' + tr('key_value_blf') + ' —' : ''"></option>
+                                            <option value="manual" :selected="keyHasNumber(k) && k.manual">{{ "provisioning.key_other_number" | t }}</option>
+                                            <template x-for="e in extensions" :key="e.id">
+                                                <option :value="e.extension" :selected="keyHasNumber(k) && !k.manual && e.extension === k.value" x-text="extName(e)"></option>
+                                            </template>
+                                        </select>
+                                        <input type="text" x-show="keyHasNumber(k) && k.manual" x-model="k.value" :placeholder="tr('key_value_number')" :aria-label="tr('key_value_number')"
+                                            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 font-mono text-sm">
+                                    </div>
+                                    <input type="text" x-model="k.label" :disabled="k.kind === 'none'" :placeholder="tr('key_label_auto')"
+                                        class="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm disabled:bg-slate-50">
+                                    <button type="button" @click="moveKey(i, -1)" :disabled="i === 0"
+                                        class="rounded px-1 text-slate-400 hover:text-slate-700 disabled:opacity-30">↑</button>
+                                    <button type="button" @click="moveKey(i, 1)" :disabled="i === form.keys.length - 1"
+                                        class="rounded px-1 text-slate-400 hover:text-slate-700 disabled:opacity-30">↓</button>
+                                    <button type="button" @click="form.keys.splice(i, 1)"
+                                        class="rounded px-2 text-slate-400 hover:text-rose-600">×</button>
+                                </div>
+                            </template>
+                            <button type="button" @click="form.keys.push({ kind: 'blf', value: '', label: '', manual: false })"
+                                class="text-xs font-semibold text-sky-700 hover:underline">{{ "provisioning.add_key" | t }}</button>
+                        </div>
+                    </div>
+
+                    <div class="space-y-1">
+                        <div class="text-sm font-semibold text-slate-700">{{ "provisioning.custom_device" | t }}</div>
+                        <p class="text-xs text-slate-500">{{ "provisioning.custom_desc" | t }}</p>
+                        <textarea x-model="form.custom" rows="4" spellcheck="false"
+                            :placeholder="customPlaceholder(form.vendor)"
+                            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 font-mono text-xs"></textarea>
+                    </div>
+
+                    <p x-show="!form.id" class="rounded-lg bg-sky-50 p-3 text-xs text-sky-800"
+                        x-text="tr('setup_window_hint').replace('{mins}', windowMins)"></p>
+
+                    <template x-if="formError">
+                        <div class="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" x-text="formError"></div>
+                    </template>
+
+                    <div class="flex justify-end gap-2">
+                        <button type="button" @click="form = null"
+                            class="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600">{{ "provisioning.cancel" | t }}</button>
+                        <button type="button" @click="save()" :disabled="saving"
+                            class="rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50">{{ "provisioning.save" | t }}</button>
+                    </div>
+                </div>
+            </template>
+        </div>
+
+        <!-- Preview -->
+        <div x-show="preview" x-cloak class="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4">
+            <template x-if="preview">
+                <div class="flex max-h-[90vh] w-full max-w-4xl flex-col space-y-3 rounded-xl bg-white p-6 shadow-xl" @keydown.escape.window="preview = null">
+                    <h2 class="text-lg font-semibold text-slate-900">
+                        {{ "provisioning.preview_title" | t }} <span class="font-mono text-sm text-slate-500" x-text="preview.name"></span>
+                    </h2>
+                    <p class="text-xs text-slate-500">{{ "provisioning.preview_desc" | t }}</p>
+                    <template x-for="e in preview.errors" :key="e">
+                        <div class="rounded-lg border border-rose-200 bg-rose-50 p-2 text-xs text-rose-700">
+                            <span>{{ "provisioning.custom_left_out" | t }}</span> <span class="font-mono" x-text="e"></span>
+                        </div>
+                    </template>
+                    <pre class="flex-1 overflow-auto rounded-lg bg-slate-900 p-3 text-xs text-slate-100" x-text="preview.body"></pre>
+                    <div class="flex justify-end">
+                        <button type="button" @click="preview = null"
+                            class="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600">{{ "provisioning.close" | t }}</button>
+                    </div>
+                </div>
+            </template>
+        </div>
+
+        <!-- Settings for every device of a vendor -->
+        <div class="space-y-3 rounded-xl bg-white p-4 shadow-sm ring-1 ring-black/5">
+            <div>
+                <h2 class="text-base font-semibold text-slate-900">{{ "provisioning.custom_vendor" | t }}</h2>
+                <p class="text-xs text-slate-500">{{ "provisioning.custom_vendor_desc" | t }}</p>
+            </div>
+            <select x-model="vendorEdit" @change="vendorText = vendorSettings[vendorEdit] || ''"
+                class="rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 text-sm">
+                <template x-for="v in vendors" :key="v.id">
+                    <option :value="v.id" :selected="v.id === vendorEdit" x-text="vendorName(v.id)"></option>
+                </template>
+            </select>
+            <textarea x-model="vendorText" rows="6" spellcheck="false" :placeholder="customPlaceholder(vendorEdit)"
+                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200 font-mono text-xs"></textarea>
+            <template x-if="vendorError">
+                <div class="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" x-text="vendorError"></div>
+            </template>
+            <div class="flex justify-end">
+                <button type="button" @click="saveVendorSettings()" :disabled="saving"
+                    class="rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50">{{ "provisioning.save" | t }}</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    function provisioningPage(opts) {
+        const api = '{{ api_prefix | safe }}/provisioning/devices';
+        const vendorApi = '{{ api_prefix | safe }}/provisioning/vendor-settings';
+        const placeholders = {
+            yealink: 'lang.gui = English\nstatic.security.user_password = user:…',
+            snom: '<phone-settings>\n  <language perm="">Deutsch</language>\n</phone-settings>',
+            grandstream: '<P1362>de</P1362>',
+            fanvil: '<<PHONE CONFIG MODULE>>',
+        };
+        const t = (window.__i18n_t || {}).provisioning || {};
+        const names = { yealink: 'Yealink', snom: 'Snom', grandstream: 'Grandstream', fanvil: 'Fanvil' };
+        return {
+            vendors: opts.vendors,
+            fetchPath: opts.fetchPath,
+            windowMins: opts.windowMins,
+            devices: [],
+            extensions: [],
+            loading: true,
+            refreshing: false,
+            error: null,
+            form: null,
+            formError: null,
+            saving: false,
+            notice: null,
+            busy: null,
+            preview: null,
+            vendorSettings: {},
+            vendorEdit: 'yealink',
+            vendorText: '',
+            vendorError: null,
+            tr(key) { return t[key] || key; },
+            vendorName(id) { return names[id] || id; },
+            vendorTested(id) { return (this.vendors.find(v => v.id === id) || {}).tested; },
+            maxLines(id) { return (this.vendors.find(v => v.id === id) || {}).max_lines || 1; },
+            formatMac(mac) { return (mac || '').match(/.{1,2}/g)?.join(':') || ''; },
+            formatTime(ts) { return ts ? new Date(ts).toLocaleString() : ''; },
+            extName(e) { return e.extension + (e.display_name ? ' – ' + e.display_name : ''); },
+            extText(e) { return this.extName(e) + (e.login_disabled ? ' (' + this.tr('disabled') + ')' : '') + (e.has_password === false ? ' (' + this.tr('no_password') + ')' : ''); },
+            lacksPassword(id) { const e = this.extensions.find(x => x.id === id); return !!e && e.has_password === false; },
+            missingPassword() {
+                const ids = new Set(this.devices.flatMap(d => d.line_ids));
+                return this.extensions.filter(e => ids.has(e.id) && e.has_password === false);
+            },
+            extLabel(id) {
+                const e = this.extensions.find(x => x.id === id);
+                return e ? this.extText(e) : '#' + id;
+            },
+            async request(url, method, body) {
+                const res = await fetch(url, {
+                    method,
+                    headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+                    body: body === undefined ? undefined : JSON.stringify(body),
+                });
+                if (res.status === 204) return null;
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data?.message || data?.error || res.statusText);
+                return data;
+            },
+            async load() {
+                this.loading = true;
+                try {
+                    const data = await this.request(api, 'GET');
+                    this.devices = data.devices || [];
+                    this.extensions = data.extensions || [];
+                    const vs = await this.request(vendorApi, 'GET');
+                    this.vendorSettings = vs.settings || {};
+                    this.vendorText = this.vendorSettings[this.vendorEdit] || '';
+                    this.error = null;
+                } catch (e) {
+                    this.error = this.tr('load_error') + ': ' + e.message;
+                } finally {
+                    this.loading = false;
+                }
+            },
+            // Keeps addresses and fetch times current; leaves the form and the
+            // vendor settings being edited alone.
+            async refresh() {
+                if (document.hidden || this.loading || this.refreshing) return;
+                this.refreshing = true;
+                try {
+                    const data = await this.request(api, 'GET');
+                    this.devices = data.devices || [];
+                    if (!this.form) this.extensions = data.extensions || [];
+                } catch (e) {
+                    // The next round tries again.
+                } finally {
+                    this.refreshing = false;
+                }
+            },
+            openCreate() {
+                this.formError = null;
+                this.form = { id: null, mac: '', vendor: 'yealink', model: '', label: '', lines: [''], keysAuto: true, keys: [], custom: '' };
+            },
+            openEdit(d) {
+                this.formError = null;
+                this.form = {
+                    id: d.id, mac: this.formatMac(d.mac), vendor: d.vendor, model: d.model || '', label: d.label || '',
+                    lines: [...d.line_ids], keysAuto: d.keys == null,
+                    keys: (d.keys || []).map(k => ({
+                        kind: k.kind, value: k.value || '', label: k.label || '',
+                        // Numbers that are no extension stay editable as text.
+                        manual: !!k.value && !this.extensions.some(e => e.extension === k.value),
+                    })),
+                    custom: d.custom_settings || '',
+                };
+            },
+            async save() {
+                const f = this.form;
+                const body = {
+                    mac: f.mac, vendor: f.vendor, model: f.model, label: f.label,
+                    lines: f.lines.filter(x => x !== '' && x != null).map(Number),
+                    keys: f.keysAuto ? null : f.keys.map(k => ({ kind: k.kind, value: k.value, label: k.label })),
+                    custom_settings: f.custom,
+                };
+                this.saving = true;
+                try {
+                    if (f.id) await this.request(api + '/' + f.id, 'PATCH', body);
+                    else await this.request(api, 'PUT', body);
+                    this.form = null;
+                    await this.load();
+                } catch (e) {
+                    this.formError = e.message;
+                } finally {
+                    this.saving = false;
+                }
+            },
+            customPlaceholder(vendor) { return placeholders[vendor] || ''; },
+            keyHasNumber(k) { return k.kind === 'blf' || k.kind === 'speed_dial'; },
+            keyNumberLabel(k) { return this.tr(k.kind === 'speed_dial' ? 'key_value_number' : 'key_value_blf'); },
+            pickKeyNumber(k, value) {
+                k.manual = value === 'manual';
+                k.value = k.manual ? '' : value;
+            },
+            moveKey(i, step) {
+                const keys = this.form.keys;
+                const j = i + step;
+                if (j < 0 || j >= keys.length) return;
+                [keys[i], keys[j]] = [keys[j], keys[i]];
+            },
+            async notifyPhone(d, action) {
+                if (action === 'reboot' && !confirm(this.tr('reboot_confirm'))) return;
+                this.busy = d.id;
+                this.error = null;
+                this.notice = null;
+                try {
+                    const res = await this.request(api + '/' + d.id + '/notify', 'POST', { action });
+                    const name = d.label || this.formatMac(d.mac);
+                    const text = this.tr('notify_' + res.outcome).replace('{status}', res.status || '');
+                    if (res.outcome === 'accepted') this.notice = name + ': ' + text;
+                    else this.error = name + ': ' + text;
+                } catch (e) {
+                    this.error = e.message;
+                } finally {
+                    this.busy = null;
+                }
+            },
+            async openPreview(d) {
+                try {
+                    const res = await this.request(api + '/' + d.id + '/preview', 'GET');
+                    this.preview = { name: d.label || this.formatMac(d.mac), body: res.body, errors: res.custom_errors || [] };
+                } catch (e) {
+                    this.error = e.message;
+                }
+            },
+            async saveVendorSettings() {
+                this.saving = true;
+                this.vendorError = null;
+                try {
+                    await this.request(vendorApi + '/' + this.vendorEdit, 'PUT', { custom_settings: this.vendorText });
+                    this.vendorSettings[this.vendorEdit] = this.vendorText.trim() ? this.vendorText : undefined;
+                    this.notice = this.tr('vendor_saved');
+                } catch (e) {
+                    this.vendorError = e.message;
+                } finally {
+                    this.saving = false;
+                }
+            },
+            async arm(d, open) {
+                try {
+                    await this.request(api + '/' + d.id + (open ? '/arm' : '/disarm'), 'POST');
+                    await this.load();
+                } catch (e) {
+                    this.error = e.message;
+                }
+            },
+            async remove(d) {
+                if (!confirm(this.tr('delete_confirm'))) return;
+                try {
+                    await this.request(api + '/' + d.id, 'DELETE');
+                    await this.load();
+                } catch (e) {
+                    this.error = e.message;
+                }
+            },
+        };
+    }
+</script>
+{% endblock %}
