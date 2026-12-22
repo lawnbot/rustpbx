@@ -98,6 +98,9 @@ console (**Provisioning**) and fetch `<path>/<vendor>/<file>`; point DHCP
 option 66 (or the phone's auto-provisioning URL) at
 `http://<pbx>:<http-port>/provision/<vendor>/`.
 
+Phones with LAN and Wi-Fi fetch with their LAN MAC, even over Wi-Fi, so
+assign that one; Wi-Fi-only phones use their Wi-Fi MAC. It is on the label.
+
 | Vendor | Status | Lines | Files |
 |--------|--------|-------|-------|
 | Yealink (desk phones, AX83H Wi-Fi handset) | tested | 16 | `<mac>.boot`, `<mac>.cfg`, `y0000000000xx.cfg` |

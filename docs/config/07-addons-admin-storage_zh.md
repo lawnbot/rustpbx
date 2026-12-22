@@ -104,6 +104,9 @@ retention_days = 90
 将 DHCP 选项 66（或话机的自动配置地址）指向
 `http://<pbx>:<http-port>/provision/<vendor>/`。
 
+同时支持 LAN 和 Wi-Fi 的话机即使通过 Wi-Fi 也使用 LAN MAC 获取配置，因此请分配 LAN MAC；
+仅支持 Wi-Fi 的话机使用 Wi-Fi MAC。MAC 地址印在标签上。
+
 | 厂商 | 状态 | 线路 | 文件 |
 |------|------|------|------|
 | Yealink（桌面话机、AX83H Wi-Fi 手柄） | 已测试 | 16 | `<mac>.boot`、`<mac>.cfg`、`y0000000000xx.cfg` |
@@ -150,7 +153,8 @@ allowed_ips = ["192.168.10.0/24"]
 # 设备未单独设置按键时：第一条线路所在部门的同事，最多 blf_max 个
 # blf_auto_department = true
 # blf_max = 10
-# 模板覆盖：<template_dir>/<vendor>.j2（minijinja）替换内置格式
+# 模板覆盖：<template_dir>/<vendor>.j2（minijinja）替换内置格式，
+# 可使用 lines、blf、phonebook、sip_host 等值
 # template_dir = "config/provisioning"
 # 话机每 N 分钟重新获取配置，控制台的修改无需重启即可生效（未变化的文件会被话机跳过）。0 = 仅开机时获取
 # resync_interval_mins = 1440

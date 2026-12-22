@@ -717,3 +717,112 @@ fn device_ip_is_the_registration_of_the_phone_not_of_a_softphone() {
     );
     assert_eq!(device_ip(&[softphone], Vendor::Yealink, fetch), None);
 }
+
+#[tokio::test]
+async fn require_tls_refuses_plain_http() {
+    let fx = build(
+        r#"allowed_ips = ["192.168.10.0/24"]
+require_tls = true"#,
+        None,
+    )
+    .await;
+    add_device(
+        &fx.state,
+        vec![fx.alice],
+        Some(chrono::Duration::minutes(30)),
+    )
+    .await;
+
+    let (status, body) = fetch(&fx.app, DEVICE_URI, LAN, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, "HTTPS required");
+    assert!(
+        device(&fx.state).await.secret_hash.is_none(),
+        "a refused request must not set a device password"
+    );
+}
+
+#[tokio::test]
+async fn vendor_template_in_template_dir_replaces_the_built_in_one() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("yealink.j2"),
+        "#!version:1.0.0.1\ncustom.mac = {{ mac }}\ncustom.user = {{ lines[0].extension }}\n",
+    )
+    .expect("write template");
+    let section = format!(
+        "allowed_ips = [\"192.168.10.0/24\"]\ntemplate_dir = '{}'",
+        dir.path().display()
+    );
+    let fx = build(&section, None).await;
+    add_device(
+        &fx.state,
+        vec![fx.alice],
+        Some(chrono::Duration::minutes(30)),
+    )
+    .await;
+
+    let (status, body) = fetch(&fx.app, DEVICE_URI, LAN, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(value_of(&body, "custom.mac").as_deref(), Some(MAC));
+    assert_eq!(value_of(&body, "custom.user").as_deref(), Some("201"));
+    assert_eq!(
+        value_of(&body, "account.1.user_name"),
+        None,
+        "the built-in template must not be rendered as well"
+    );
+}
+
+#[tokio::test]
+async fn addon_is_not_mounted_unless_listed() {
+    let mut config = Config {
+        http_addr: "127.0.0.1:0".to_string(),
+        database_url: "sqlite::memory:".to_string(),
+        proxy: ProxyConfig {
+            addr: "127.0.0.1".to_string(),
+            udp_port: Some(free_udp_port()),
+            modules: Some(vec![]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    config.addons.insert(
+        ADDON_ID.to_string(),
+        toml::from_str::<toml::Value>(LAN_ONLY).expect("provisioning section"),
+    );
+    let state = AppStateBuilder::new()
+        .with_config(config)
+        .with_skip_sip_bind()
+        .build()
+        .await
+        .expect("build test app state");
+    let app = crate::app::create_router(state);
+
+    let (status, _) = fetch(&app, DEVICE_URI, LAN, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Every locale file parses on its own and has exactly the keys of `en`, so
+/// no language falls back to another one.
+#[test]
+fn every_locale_has_every_key() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = manifest_dir.join("src/addons/provisioning/locales");
+    let keys = |code: &str| -> std::collections::BTreeSet<String> {
+        let path = dir.join(format!("{code}.toml"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let table: toml::Table =
+            toml::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+        table["provisioning"]
+            .as_table()
+            .expect("[provisioning] table")
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let en = keys("en");
+    for code in ["de", "zh", "ar", "ja"] {
+        assert_eq!(keys(code), en, "keys of {code}.toml differ from en.toml");
+    }
+}
