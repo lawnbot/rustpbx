@@ -22,6 +22,9 @@ mod test_dnd_e2e;
 #[path = "proxy_flow/test_feature_codes_e2e.rs"]
 mod test_feature_codes_e2e;
 
+#[path = "proxy_flow/test_park_e2e.rs"]
+mod test_park_e2e;
+
 #[path = "proxy_flow/test_pickup_e2e.rs"]
 mod test_pickup_e2e;
 

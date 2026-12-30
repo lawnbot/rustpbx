@@ -2364,6 +2364,7 @@ impl CallModule {
         if self.handle_conference_invite(tx, cookie.clone()).await? { return Ok(()); }
         if self.handle_feature_code_invite(tx, cookie.clone()).await? { return Ok(()); }
         if self.handle_pickup_invite(tx, cookie.clone()).await? { return Ok(()); }
+        if self.handle_park_invite(tx, cookie.clone()).await? { return Ok(()); }
 
         // Check for incoming INVITE with Replaces header (seat replacement scenario)
         if let Some((replaces_call_id, replaces_to_tag, replaces_from_tag)) =
@@ -3134,6 +3135,57 @@ impl CallModule {
             }
         };
         info!(?target, picked = %ringing.session_id(), picker = %session_id, "Picking up call");
+        self.join_claimed_call(tx, cookie, session_id, ringing, room).await?;
+        Ok(true)
+    }
+
+    /// Call park (see [`crate::proxy::park`]): a local phone dials the code
+    /// that retrieves a parked call. Returns `false` for any other INVITE.
+    async fn handle_park_invite(&self, tx: &mut Transaction, cookie: TransactionCookie) -> Result<bool> {
+        use crate::proxy::park::{self, ParkCode};
+        let config = self.inner.server.proxy_config.load().call_park.clone();
+        let Some(code) = tx.original.uri.user().and_then(|user| park::parse_code(config.as_ref(), user)) else {
+            return Ok(false);
+        };
+        if cookie.get_extension::<TrunkContext>().is_some() {
+            return Ok(false);
+        }
+        let ParkCode::Retrieve(wanted) = code else {
+            // Nothing to park here: the code only works as a transfer target.
+            info!("Call park: the park code was dialed instead of used as a transfer target");
+            tx.reply(rsipstack::sip::StatusCode::Forbidden).await.ok();
+            return Ok(true);
+        };
+        let requester = tx.original.from_header()?.uri()?.user().map(str::to_string);
+        let session_id = tx.original.call_id_header()?.value().to_string();
+        let room = crate::call::runtime::ConferenceId::from(format!("park-{session_id}"));
+        let conferences = self.inner.server.conference_server.clone();
+        conferences.create_conference(room.clone(), Some(2)).await?;
+        let registry = &self.inner.server.active_call_registry;
+        let parked = match park::claim(registry, wanted.as_deref(), requester.as_deref(), &room.0).await {
+            Ok(handle) => handle,
+            Err(reason) => {
+                info!(?wanted, %reason, "Call park: nothing to retrieve");
+                conferences.destroy_conference(&room).await.ok();
+                tx.reply(rsipstack::sip::StatusCode::NotFound).await.ok();
+                return Ok(true);
+            }
+        };
+        info!(?wanted, parked = %parked.session_id(), by = %session_id, "Retrieving parked call");
+        self.join_claimed_call(tx, cookie, session_id, parked, room).await?;
+        Ok(true)
+    }
+
+    /// Answer this INVITE into `room`, where the `claimed` call already waits
+    /// or arrives, and tie the two calls together.
+    async fn join_claimed_call(
+        &self,
+        tx: &mut Transaction,
+        cookie: TransactionCookie,
+        session_id: String,
+        claimed: crate::proxy::proxy_call::sip_session::SipSessionHandle,
+        room: crate::call::runtime::ConferenceId,
+    ) -> Result<()> {
         let mut dialplan = Dialplan::new(session_id.clone(), tx.original.clone(), DialDirection::Inbound)
             .with_media(self.inner.server.default_media_config());
         dialplan.media.proxy_mode = crate::config::MediaProxyMode::All;
@@ -3142,16 +3194,16 @@ impl CallModule {
             app_params: Some(serde_json::json!({"id": room.0})),
             auto_answer: true,
         };
-        // Returns once the picker's INVITE is settled; its session runs on.
+        // Returns once this INVITE is settled; its session runs on.
         let served = self.build_and_serve_dialplan(tx, cookie, dialplan).await;
-        pickup::couple(
-            conferences,
-            ringing,
+        crate::proxy::pickup::couple(
+            self.inner.server.conference_server.clone(),
+            claimed,
             self.inner.server.active_call_registry.get_handle(&session_id),
             room,
             self.inner.server.cancel_token.child_token(),
         );
-        served.map(|()| true)
+        served
     }
 
     /// When an in-dialog BYE/INFO arrives on a node that does not own the

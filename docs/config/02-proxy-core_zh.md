@@ -308,6 +308,15 @@ passthrough_failure = true
 # Hot-reloadable.
 # pickup_prefix = "**"
 
+# Call park. Transfer a call to park_code: the other party hears hold music.
+# Any local phone takes it back with retrieve_code: first a call this
+# extension parked itself, else the one waiting longest. <retrieve_code>
+# <extension> (e.g. *1201) takes the call 201 parked. A call nobody retrieves
+# within timeout_secs rings the extension that parked it (0 = never), and is
+# parked again when that one does not answer. Unset (default) disables call
+# park. Hot-reloadable; an empty code disables that function.
+# call_park = { park_code = "*2", retrieve_code = "*1", timeout_secs = 120 }
+
 # Direct extension-to-extension (P2P) calls: when a callee has multiple
 # registered devices, ring ALL of them in parallel and connect the first that
 # answers (the remaining forks are cancelled). Default: true.

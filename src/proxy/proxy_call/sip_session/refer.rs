@@ -138,13 +138,17 @@ impl SipSession {
             SipSession::notify_refer_bounded(&dialog, StatusCode::NotImplemented, "terminated;reason=noresource").await?;
             return Ok(());
         }
+        let park_target = self.park_target(&dialog, &target_uri).await;
         // P1a: a locally registered target rings directly, bypassing route
         // rules (mirrors the inbound INVITE locator-first order).
         let locator_direct = !conference_target
+            && park_target.is_none()
             && Self::refer_target_locally_registered(&self.server, &target_uri).await;
         // R1: resolve app targets for BOTH refer flavors; an attended REFER
         // to an app runs the in-session hand-off like the blind path.
-        let app_target = if !conference_target && !locator_direct {
+        let app_target = if park_target.is_some() {
+            park_target
+        } else if !conference_target && !locator_direct {
             match Self::resolve_refer_app_target(
                 &self.server, &self.context.session_id, &target_uri, None, &TransactionCookie::default(),
             ).await {

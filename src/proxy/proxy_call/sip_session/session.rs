@@ -120,6 +120,8 @@ pub enum DialogSide {
 pub(crate) struct PendingRefer {
     pub(crate) dialog: Option<InviteDialog>,
     pub(crate) transferor: Option<LegId>,
+    /// The leg that talks to the target once it answers.
+    pub(crate) anchor: LegId,
     pub(crate) target: String,
     pub(crate) source: Option<crate::rwi::TransferSource>,
     /// The CC agent the SIP target dials, when it is a registered agent —
@@ -8786,6 +8788,7 @@ if self.meta.transferred
                     PendingRefer {
                         dialog: Some(dialog),
                         transferor: Some(leg_id.clone()),
+                        anchor: LegId::from("caller"),
                         target: target.clone(),
                         source,
                         target_agent,
@@ -9121,15 +9124,26 @@ if self.meta.transferred
     /// settles it — bridged on answer, otherwise the post-disconnect handler
     /// (return app, else hangup) takes the caller.
     pub(super) async fn hand_off_caller_to_sip_target(&mut self, target: &str) -> Result<()> {
-        let caller = LegId::from("caller");
+        self.hand_off_leg_to_sip_target(LegId::from("caller"), target)
+            .await
+    }
+
+    /// [`Self::hand_off_caller_to_sip_target`] for the party on `anchor`: the
+    /// caller, or the called party after the caller left the call.
+    pub(super) async fn hand_off_leg_to_sip_target(
+        &mut self,
+        anchor: LegId,
+        target: &str,
+    ) -> Result<()> {
         let target_leg = LegId::new(format!("transfer-{}", uuid::Uuid::new_v4()));
-        let source = self.transfer_source_snapshot(&caller).await;
+        let source = self.transfer_source_snapshot(&anchor).await;
         self.stash_transfer_source(source.clone());
         self.pending_refers.insert(
             target_leg.clone(),
             PendingRefer {
                 dialog: None,
                 transferor: None,
+                anchor: anchor.clone(),
                 target: target.to_string(),
                 source,
                 // The app hand-off has no SIP target to resolve; the receiving
@@ -9145,7 +9159,7 @@ if self.meta.transferred
                 target.to_string(),
                 Some(target_leg.clone()),
                 vec![],
-                Some(caller),
+                Some(anchor),
                 None,
             )
             .await
@@ -9180,6 +9194,7 @@ if self.meta.transferred
         };
         self.meta.transfer_in_progress = false;
         if status == 200 {
+            self.forget_park_return();
             // The REFER-dialed target answered in-session while the session
             // row stays the transferor's: stamp the receiving agent's record
             // so the end-of-call write produces her own statistics row
@@ -15654,6 +15669,21 @@ impl SipSession {
                 CommandResult::success()
             }
 
+            CallCommand::QueryParkedCall { reply } => {
+                let _ = reply.send(self.parked_call());
+                CommandResult::success()
+            }
+
+            CallCommand::RetrieveParkedCall { room, reply } => {
+                let result = self.retrieve_parked_call(&room).await;
+                let _ = reply.send(result.as_ref().copied().map_err(ToString::to_string));
+                Self::ok_or_failure(result)
+            }
+
+            CallCommand::ReturnParkedCall { extension } => {
+                Self::ok_or_failure(self.return_parked_call(&extension).await)
+            }
+
             CallCommand::Pickup { reply, .. } => {
                 let _ = reply.send(Err("the call is not ringing".to_string()));
                 CommandResult::failure("the call is not ringing".to_string())
@@ -15988,7 +16018,7 @@ impl SipSession {
                     }
                 }
 
-                if self.pending_refers.contains_key(&leg_id) {
+                if let Some(caller) = self.pending_refers.get(&leg_id).map(|p| p.anchor.clone()) {
                     let result: Result<()> = async {
                         let peer = self
                             .legs
@@ -16000,7 +16030,6 @@ impl SipSession {
                         Self::accept_leg_answer(&peer, sdp).await?;
                         self.legs.set_answer(leg_id.clone(), sdp.to_string());
                         self.mark_leg_connected_if_not_held(&leg_id);
-                        let caller = LegId::from("caller");
                         if self.media_leg(&caller).is_none() {
                             // A bypass call must negotiate its own PBX peer
                             // before it can join the independent target leg.

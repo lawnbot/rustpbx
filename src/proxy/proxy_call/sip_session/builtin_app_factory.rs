@@ -428,6 +428,11 @@ impl BuiltinAppFactory {
                 Some(Box::new(crate::call::app::feature_confirm::FeatureConfirmApp::new(sound))
                     as Box<dyn crate::call::app::CallApp>)
             }
+            "park" => {
+                let parked_by = params.as_ref()?.get("parked_by")?.as_str()?.to_string();
+                Some(Box::new(crate::call::app::park::ParkApp::new(parked_by))
+                    as Box<dyn crate::call::app::CallApp>)
+            }
             "conference" => {
                 let conf_id = params
                     .as_ref()?

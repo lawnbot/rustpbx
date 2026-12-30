@@ -588,6 +588,10 @@ pub(crate) enum TransferTarget {
     Conference {
         id: String,
     },
+    /// Call park: hold music until a phone retrieves the call.
+    Park {
+        parked_by: String,
+    },
     /// Realtime (AI voice) app started with a `[[realtime]]` preset name.
     Realtime {
         preset: String,
@@ -622,6 +626,7 @@ pub(crate) fn transfer_target_type_str(target: &TransferTarget) -> Option<&'stat
         TransferTarget::RoutePoint { .. } => Some("route_point"),
         TransferTarget::Voicemail { .. } => Some("voicemail"),
         TransferTarget::Conference { .. } => Some("conference"),
+        TransferTarget::Park { .. } => Some("park"),
         TransferTarget::Realtime { .. } => Some("realtime"),
         TransferTarget::Bridge { .. } => Some("bridge"),
         TransferTarget::Sip { .. } => Some("sip"),
@@ -677,6 +682,12 @@ enum RoutePointHandoff {
 /// result with transfer‑specific data (queue query params, voip_bridge options).
 /// Bare strings without a recognised prefix get `sip:` prepended.
 pub(crate) fn parse_transfer_target(target: &str) -> TransferTarget {
+    // Internal target of a transfer to the call-park code.
+    if let Some(parked_by) = target.strip_prefix("park:").filter(|by| !by.is_empty()) {
+        return TransferTarget::Park {
+            parked_by: parked_by.to_string(),
+        };
+    }
     // 1. `bridge:` is too complex for TransferEndpoint – parse inline.
     if let Some(rest) = target
         .strip_prefix("bridge:")
@@ -2259,6 +2270,10 @@ impl SipSession {
             TransferTarget::Conference { id } => {
                 info!(session_id = %self.id, %leg_id, conf_id = %id, "Handling conference transfer by starting ConferenceApp");
                 self.start_conference_app(&id).await
+            }
+            TransferTarget::Park { parked_by } => {
+                info!(session_id = %self.id, %leg_id, %parked_by, "Parking call");
+                self.start_park_app(&parked_by).await
             }
             TransferTarget::Realtime { preset } => {
                 info!(session_id = %self.id, %leg_id, %preset, "Handling realtime transfer by starting RealtimeApp");
