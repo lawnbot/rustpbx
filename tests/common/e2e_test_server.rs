@@ -54,6 +54,10 @@ pub struct E2eTestServerInject {
     pub database: Option<sea_orm::DatabaseConnection>,
     /// Register the `presence` module (SUBSCRIBE / PUBLISH) after `auth`.
     pub register_presence: bool,
+    /// `[[realtime]]` presets installed via `with_realtime_presets`. The
+    /// realtime app resolves presets from this slot (the app context builds
+    /// its `Config` from the server's ArcSwap, not from ProxyConfig).
+    pub realtime_presets: Option<Vec<rustpbx::config::RealtimePreset>>,
 }
 
 
@@ -70,6 +74,7 @@ impl Default for E2eTestServerInject {
             rtp_config: None,
             database: None,
             register_presence: false,
+            realtime_presets: None,
         }
     }
 }
@@ -364,6 +369,9 @@ impl E2eTestServer {
         }
         if let Some(rtp_config) = &inject.rtp_config {
             builder = builder.with_rtp_config(rtp_config.clone());
+        }
+        if let Some(presets) = &inject.realtime_presets {
+            builder = builder.with_realtime_presets(Some(presets.clone()));
         }
         // Registered like in `app.rs` when `[proxy.emergency]` is set.
         if let Some(emergency) = emergency {

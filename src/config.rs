@@ -13,7 +13,7 @@ use rsipstack::sip::StatusCode;
 use rustpbx_models::DatabasePoolConfig;
 use rustrtc::IceServer;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{collections::HashMap, net::IpAddr, path::PathBuf};
+use std::{collections::{BTreeMap, HashMap}, net::IpAddr, path::PathBuf};
 
 /// Default AMI HTTP endpoint path.
 pub const DEFAULT_AMI_PATH: &str = "/ami/v1";
@@ -524,6 +524,14 @@ pub struct RecordingPolicy {
     /// Default 30 (~30 min at 60s interval).
     #[serde(default)]
     pub retry_max_attempts: Option<u32>,
+    /// Revive an exhausted retry budget once the marker has been quiet for
+    /// this long (seconds): storage outages longer than the retry horizon
+    /// recover automatically instead of stranding recordings forever. Every
+    /// retry failure rewrites the marker file, refreshing its mtime, so the
+    /// cadence becomes retry bursts separated by this much cool-down.
+    /// Default 21600 (6 h); `0` disables revival.
+    #[serde(default)]
+    pub retry_revival_after_secs: Option<u64>,
     /// Upload completion SLA window in seconds (hangup/first-fail → success).
     /// Default 600 (10 minutes). Breaches increment a Prometheus counter.
     #[serde(default)]
@@ -878,6 +886,12 @@ impl RecordingPolicy {
         self.retry_max_attempts.unwrap_or(30).max(1)
     }
 
+    /// Quiet-window revival of an exhausted retry budget; see
+    /// `retry_revival_after_secs`.
+    pub fn effective_retry_revival_after_secs(&self) -> u64 {
+        self.retry_revival_after_secs.unwrap_or(21_600)
+    }
+
     /// Hangup/fail → upload-success SLA window (default 10 minutes).
     pub fn effective_upload_sla_secs(&self) -> u64 {
         self.upload_sla_secs.unwrap_or(600).max(1)
@@ -943,6 +957,9 @@ pub struct Config {
     /// report reads that table. Default 300; 0 disables the rollup.
     #[serde(default = "default_cdr_rollup_interval")]
     pub cdr_rollup_interval: u64,
+    /// Scheduled report maintenance (`[reporting]`). See [`ReportingConfig`].
+    #[serde(default)]
+    pub reporting: ReportingConfig,
     #[serde(default)]
     pub log_rotation: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1067,6 +1084,31 @@ pub struct Config {
     pub max_audio_download_bytes: u64,
 }
 
+/// The `[reporting]` section: scheduled report maintenance on this node.
+///
+/// The scheduler runs only when `enabled` is true. Disabled by default to
+/// avoid every cluster node writing the same pre-aggregations on upgrade;
+/// enable it on exactly one node (via `config.toml` or the console Reports
+/// page). The flag is hot-reloaded from `config.toml` on every scheduler
+/// poll, so toggling it needs no restart.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReportingConfig {
+    /// Default false. Set true on one cluster node to run the scheduled
+    /// report pre-aggregation jobs.
+    #[serde(default = "default_reporting_enabled", alias = "enable")]
+    pub enabled: bool,
+}
+
+fn default_reporting_enabled() -> bool {
+    false
+}
+
+impl Default for ReportingConfig {
+    fn default() -> Self {
+        Self { enabled: false }
+    }
+}
+
 /// The `[cipher]` section.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CipherConfig {
@@ -1105,8 +1147,14 @@ impl CipherConfig {
         active_http: Option<&rustpbx_crypto::http::CipherHttpConfig>,
         fresh: Option<CipherConfig>,
     ) -> Option<CipherConfig> {
-        let http = active_http.cloned();
-        fresh.map(|fresh| CipherConfig { http, ..fresh })
+        match (active_http.cloned(), fresh) {
+            (None, fresh) => fresh,
+            (http, Some(fresh)) => Some(CipherConfig { http, ..fresh }),
+            (Some(http), None) => Some(CipherConfig {
+                http: Some(http),
+                ..Default::default()
+            }),
+        }
     }
 }
 
@@ -1311,6 +1359,15 @@ pub struct SecurityConfig {
     pub alerts: AlertsConfig,
 }
 
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            bans: BanConfig::default(),
+            alerts: AlertsConfig::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BanConfig {
     #[serde(default = "default_true")]
@@ -1323,6 +1380,15 @@ pub struct BanConfig {
     pub ban_durations_secs: Vec<u64>,
     #[serde(default)]
     pub protected_cidrs: Vec<String>,
+    /// An unauthenticated 401/407 challenge whose Call-ID never completes a
+    /// successful authenticated retry within this window counts as one auth
+    /// failure. `0` disables unauthenticated-challenge accounting.
+    #[serde(default = "default_challenge_settle_secs")]
+    pub challenge_settle_secs: u64,
+    /// Periodic DB reconcile interval for cluster-wide ban state. `0` disables
+    /// the background reconcile task.
+    #[serde(default = "default_reconcile_interval_secs")]
+    pub reconcile_interval_secs: u64,
 }
 
 impl Default for BanConfig {
@@ -1333,6 +1399,8 @@ impl Default for BanConfig {
             window_secs: default_ban_window_secs(),
             ban_durations_secs: default_ban_durations(),
             protected_cidrs: Vec::new(),
+            challenge_settle_secs: default_challenge_settle_secs(),
+            reconcile_interval_secs: default_reconcile_interval_secs(),
         }
     }
 }
@@ -1347,6 +1415,14 @@ fn default_ban_window_secs() -> u64 {
 
 fn default_ban_durations() -> Vec<u64> {
     vec![3600, 86400, 604800]
+}
+
+fn default_challenge_settle_secs() -> u64 {
+    15
+}
+
+fn default_reconcile_interval_secs() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -1596,12 +1672,35 @@ pub struct CallRecordConfig {
     /// excluded; disabled by default.
     #[serde(default)]
     pub track_queue_latency: bool,
-    /// Optional local directory where overflow CDRs are written when the
-    /// primary CDR channel is full or closed.
-    #[serde(default)]
+    /// Local directory where overflow CDRs are written when the primary
+    /// CDR channel is full/closed or the batch save failed after retries.
+    /// Defaults to `./config/cdr-fallback` so an overloaded database never
+    /// loses the record entirely; set it to an empty string to disable the
+    /// local overflow archive.
+    #[serde(default = "default_call_record_fallback_dir")]
     pub fallback_dir: Option<String>,
+    /// Interval between fallback-archive replay scans in seconds. Each scan
+    /// re-ingests the overflow CDR files written while the database was
+    /// unavailable; `0` disables the replay worker.
+    #[serde(default = "default_call_record_fallback_replay_interval_secs")]
+    pub fallback_replay_interval_secs: u64,
+    /// Maximum overflow files re-ingested per scan so a long outage cannot
+    /// turn one recovery tick into an unbounded insert stampede.
+    #[serde(default = "default_call_record_fallback_replay_batch")]
+    pub fallback_replay_batch: usize,
     #[serde(flatten)]
     pub storage: CallRecordStorageConfig,
+}
+
+impl CallRecordConfig {
+    /// The resolved overflow archive directory: trimmed, with the empty
+    /// string meaning disabled (read-only filesystem escape hatch).
+    pub fn resolved_fallback_dir(&self) -> Option<&str> {
+        self.fallback_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Serialize)]
@@ -1752,6 +1851,20 @@ fn default_call_record_root() -> String {
 
 fn default_call_record_local_root() -> String {
     "./config/cdr".to_string()
+}
+
+/// Default overflow CDR archive directory: local best-effort storage so a
+/// saturated database or a full channel never loses the record entirely.
+fn default_call_record_fallback_dir() -> Option<String> {
+    Some("./config/cdr-fallback".to_string())
+}
+
+fn default_call_record_fallback_replay_interval_secs() -> u64 {
+    300
+}
+
+fn default_call_record_fallback_replay_batch() -> usize {
+    200
 }
 
 pub use rustpbx_sipflow::config::{
@@ -2430,6 +2543,12 @@ pub struct ProxyConfig {
     /// default. Disabled by default; per-trunk `support_prack` overrides this.
     #[serde(default)]
     pub support_prack: bool,
+    /// Send RFC 4916 connected-line `UPDATE` requests with `P-Asserted-Identity`
+    /// to the remaining parties when a transfer completes, so phones update
+    /// their display from the transferor to the new remote party. Disabled by
+    /// default; set to `true` to enable.
+    #[serde(default)]
+    pub send_display_update: bool,
     #[serde(default = "default_rtp_timeout")]
     pub rtp_timeout: Option<u64>,
     #[serde(default = "default_session_cmd_channel_capacity")]
@@ -2825,6 +2944,8 @@ pub struct DialplanHints {
     pub media_mode: Option<MediaProxyMode>,
     /// Video policy from trunk config
     pub video_policy: Option<crate::proxy::routing::VideoPolicy>,
+    /// T.38 UDPTL relay (mode B) override from the trunk config.
+    pub t38_relay: Option<bool>,
     /// Per-trunk override for the advertised external IP (SDP c=/o= and ICE).
     pub external_ip: Option<String>,
     /// Per-trunk override for the local bind IP.
@@ -2950,6 +3071,14 @@ pub struct GracefulShutdownConfig {
     /// the flag). Default `false`.
     #[serde(default)]
     pub enabled_at_startup: bool,
+    /// Post-drain artifact flush budget in seconds: after the active calls
+    /// have drained, the call-record producers (CDR/recording/sipflow
+    /// uploads, CDR-webhook deliveries) get this window to finish before
+    /// the runtime token is cancelled and the process exits. Without it
+    /// the last call's recording is killed mid-upload on every drain
+    /// (rolling handover, docker stop). Default 120s; `0` waits forever.
+    #[serde(default = "default_graceful_shutdown_artifact_flush_secs")]
+    pub artifact_flush_secs: u64,
 }
 
 impl Default for GracefulShutdownConfig {
@@ -2957,6 +3086,7 @@ impl Default for GracefulShutdownConfig {
         Self {
             drain_timeout_secs: default_graceful_shutdown_drain_timeout(),
             enabled_at_startup: false,
+            artifact_flush_secs: default_graceful_shutdown_artifact_flush_secs(),
         }
     }
 }
@@ -2968,12 +3098,26 @@ fn default_graceful_shutdown_drain_timeout() -> u64 {
     3600
 }
 
+fn default_graceful_shutdown_artifact_flush_secs() -> u64 {
+    // Room for one large recording (a max-duration call's WAV is tens of
+    // MB) over a slow uplink; typical uploads finish in seconds so this
+    // only bites when the storage endpoint is actually unreachable.
+    120
+}
+
 impl GracefulShutdownConfig {
     /// Effective drain timeout: `None` (wait indefinitely) only when the
     /// user explicitly configured zero.
     pub fn effective_timeout(&self) -> Option<std::time::Duration> {
         (self.drain_timeout_secs > 0)
             .then(|| std::time::Duration::from_secs(self.drain_timeout_secs))
+    }
+
+    /// Effective artifact-flush budget: `None` (wait indefinitely) only
+    /// when the user explicitly configured zero.
+    pub fn effective_artifact_flush(&self) -> Option<std::time::Duration> {
+        (self.artifact_flush_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.artifact_flush_secs))
     }
 }
 
@@ -3170,6 +3314,39 @@ pub struct RealtimePreset {
     /// Hang the call up when the realtime WebSocket closes (default true).
     #[serde(default)]
     pub hangup_on_disconnect: Option<bool>,
+    /// Extra query parameters appended to the WebSocket URL (plain-WS
+    /// endpoints route by query — e.g. `agent_id`, `tenant`). OpenAI's
+    /// `model` stays a dedicated field and is appended too.
+    #[serde(default)]
+    pub query: HashMap<String, String>,
+    /// Extra upgrade headers for the WebSocket handshake (plain-WS
+    /// endpoints authenticate by header — e.g. an `X-Api-Key`-style name). The OpenAI
+    /// `Authorization: Bearer` from `api_key` stays a dedicated header and
+    /// is merged alongside these.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Tools the AI may invoke during the call, keyed by tool name
+    /// (`[realtime.tools.<name>]`). One builtin is understood: `hangup`
+    /// ends the call. Any other name is an operator-defined tool: the
+    /// model's function call is broadcast to the business side as a RWI
+    /// `realtime_event` (`function_call`) and acknowledged to the model so
+    /// the conversation can continue — the PBX itself executes nothing.
+    /// Config-only on purpose: tool wiring is an operator decision, not
+    /// per-call app-param input.
+    #[serde(default)]
+    pub tools: BTreeMap<String, RealtimeToolConfig>,
+}
+
+/// One tool definition under `[realtime.tools.<name>]`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct RealtimeToolConfig {
+    /// Shown to the model. Builtins get a sensible default when omitted.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// JSON-schema `properties` for the function's arguments; wrapped into
+    /// a full object schema when announced to the provider.
+    #[serde(default)]
+    pub parameters: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl AmiConfig {
@@ -3435,6 +3612,7 @@ impl Default for ProxyConfig {
             session_timer_always: false,
             session_expires: Some(600),
             support_prack: false,
+            send_display_update: false,
             rtp_timeout: default_rtp_timeout(),
             session_cmd_channel_capacity: default_session_cmd_channel_capacity(),
             session_state_channel_capacity: default_session_state_channel_capacity(),
@@ -3510,7 +3688,9 @@ impl Default for CallRecordConfig {
             channel_capacity: default_call_record_channel_capacity(),
             batch_size: default_call_record_batch_size(),
             track_queue_latency: false,
-            fallback_dir: None,
+            fallback_dir: default_call_record_fallback_dir(),
+            fallback_replay_interval_secs: default_call_record_fallback_replay_interval_secs(),
+            fallback_replay_batch: default_call_record_fallback_replay_batch(),
             storage: CallRecordStorageConfig::Local {
                 #[cfg(target_os = "windows")]
                 root: "./config/cdr".to_string(),
@@ -3536,6 +3716,7 @@ impl Default for Config {
             stats_log: None,
             stats_interval: default_stats_interval(),
             cdr_rollup_interval: default_cdr_rollup_interval(),
+            reporting: ReportingConfig::default(),
             log_rotation: String::new(),
             http_access_skip_paths: Vec::new(),
             proxy: ProxyConfig::default(),
@@ -3592,6 +3773,18 @@ impl Config {
         match &self.graceful_shutdown {
             Some(c) => c.effective_timeout(),
             None => Some(std::time::Duration::from_secs(300)),
+        }
+    }
+
+    /// Post-drain artifact flush budget (recordings/CDRs/sipflow
+    /// uploads). Section absent → default 120s; `artifact_flush_secs = 0`
+    /// → `None` (wait forever).
+    pub fn artifact_flush_timeout(&self) -> Option<std::time::Duration> {
+        match &self.graceful_shutdown {
+            Some(c) => c.effective_artifact_flush(),
+            None => Some(std::time::Duration::from_secs(
+                default_graceful_shutdown_artifact_flush_secs(),
+            )),
         }
     }
 
@@ -4401,6 +4594,33 @@ bucket = "default-recordings"
             DEFAULT_CALL_RECORD_CHANNEL_CAPACITY
         );
         assert_eq!(defaulted.batch_size, DEFAULT_CALL_RECORD_BATCH_SIZE);
+        // The overflow archive is on by default: a saturated DB or a full
+        // channel must never lose the record entirely.
+        assert_eq!(
+            defaulted.fallback_dir.as_deref(),
+            Some("./config/cdr-fallback")
+        );
+        assert!(
+            crate::callrecord::LocalFileOverflowHandler::from_config(&defaulted).is_some(),
+            "the default config must enable the local overflow handler"
+        );
+        // The replay worker is on by default at a 300s cadence, 200 files
+        // per scan.
+        assert_eq!(defaulted.fallback_replay_interval_secs, 300);
+        assert_eq!(defaulted.fallback_replay_batch, 200);
+
+        // An explicit empty string disables the archive (escape hatch for
+        // read-only filesystems).
+        let disabled: CallRecordConfig = toml::from_str(
+            r#"
+            type = "local"
+            root = "./cdr"
+            fallback_dir = ""
+            "#,
+        )
+        .unwrap();
+        assert_eq!(disabled.fallback_dir.as_deref(), Some(""));
+        assert!(crate::callrecord::LocalFileOverflowHandler::from_config(&disabled).is_none());
     }
 
     #[test]
@@ -4775,6 +4995,18 @@ bucket = "default-recordings"
         let enabled: ProxyConfig =
             toml::from_str("addr = \"127.0.0.1\"\nsupport_prack = true").unwrap();
         assert!(enabled.support_prack);
+    }
+
+    #[test]
+    fn test_send_display_update_defaults_off_and_deserializes() {
+        assert!(!ProxyConfig::default().send_display_update);
+
+        let omitted: ProxyConfig = toml::from_str("addr = \"127.0.0.1\"").unwrap();
+        assert!(!omitted.send_display_update);
+
+        let enabled: ProxyConfig =
+            toml::from_str("addr = \"127.0.0.1\"\nsend_display_update = true").unwrap();
+        assert!(enabled.send_display_update);
     }
 
     #[test]
@@ -5399,8 +5631,42 @@ session_secret = "e1.cfg.sk-real"
         assert_eq!(masking.reveal_rate_limit_per_min, 7);
         assert_eq!(retained.value_markers, vec!["KMS_SECRET[".to_string()]);
         assert_eq!(retained.on_encode_error, rustpbx_crypto::OnEncodeError::Mask);
-        // No freshly loaded section at all → nothing to run with.
-        assert!(CipherConfig::retaining_active_http(Some(&active), None).is_none());
+        // Deleting the entire `[cipher]` section on reload must still keep the
+        // previously active `[cipher.http]` instead of silently disabling it.
+        let retained_from_none =
+            CipherConfig::retaining_active_http(Some(&active), None).unwrap();
+        assert_eq!(
+            retained_from_none.http.as_ref().unwrap().endpoint,
+            "http://old/"
+        );
+        assert!(retained_from_none.masking.is_none());
+        assert!(retained_from_none.value_markers.is_empty());
+        // Neither active nor freshly configured → stays None.
+        assert!(CipherConfig::retaining_active_http(None, None).is_none());
     }
 
+    #[test]
+    fn reporting_defaults_disabled_and_parses_toggle() {
+        let absent: Config = toml::from_str("[proxy]\naddr = \"127.0.0.1\"\n").unwrap();
+        assert!(
+            !absent.reporting.enabled,
+            "scheduled reporting defaults off"
+        );
+        assert!(!Config::default().reporting.enabled);
+
+        let enabled: Config =
+            toml::from_str("[proxy]\naddr = \"127.0.0.1\"\n[reporting]\nenabled = true\n")
+                .unwrap();
+        assert!(enabled.reporting.enabled);
+
+        let disabled: Config =
+            toml::from_str("[proxy]\naddr = \"127.0.0.1\"\n[reporting]\nenabled = false\n")
+                .unwrap();
+        assert!(!disabled.reporting.enabled);
+
+        let alias: Config =
+            toml::from_str("[proxy]\naddr = \"127.0.0.1\"\n[reporting]\nenable = true\n")
+                .unwrap();
+        assert!(alias.reporting.enabled);
+    }
 }

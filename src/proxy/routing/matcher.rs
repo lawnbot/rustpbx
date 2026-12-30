@@ -1598,6 +1598,7 @@ pub fn merge_trunk_media_hints(hints: &mut Option<DialplanHints>, trunk: &TrunkC
         && trunk.diversion_headers.is_none()
         && trunk.history_info.is_none()
         && trunk.support_prack.is_none()
+        && trunk.t38_relay.is_none()
     {
         return;
     }
@@ -1608,6 +1609,9 @@ pub fn merge_trunk_media_hints(hints: &mut Option<DialplanHints>, trunk: &TrunkC
     }
     if let Some(v) = trunk.support_prack {
         hints.support_prack = Some(v);
+    }
+    if let Some(v) = trunk.t38_relay {
+        hints.t38_relay = Some(v);
     }
     if trunk.diversion_headers.is_some() || trunk.history_info.is_some() {
         let policy = hints
@@ -1628,6 +1632,9 @@ pub fn merge_trunk_media_hints(hints: &mut Option<DialplanHints>, trunk: &TrunkC
     }
     if let Some(video_policy) = trunk.video_policy.clone() {
         hints.video_policy = Some(video_policy);
+    }
+    if let Some(t38_relay) = trunk.t38_relay {
+        hints.t38_relay = Some(t38_relay);
     }
     if let Some(recording) = trunk.recording.clone() {
         hints.recording = Some(recording);

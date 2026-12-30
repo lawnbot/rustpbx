@@ -425,6 +425,26 @@ pub(crate) fn extract_peer_reentry_root(request: &Request) -> Option<String> {
     normalize_custom(&root)
 }
 
+/// Whether a peer child-leg INVITE carrying the reentry marker is a SPLIT
+/// wire — the leg gets a session id of its own — or an ADOPTED agent dial:
+/// the leg takes the marker's root as its session id. A consult dial always
+/// splits. Otherwise the wire is split exactly when its root candidate (the
+/// dispatching session's id) is NOT the root the marker names. Shared by
+/// the receiver's id decision (`inherited_child_session_id`) and its
+/// delivery bookkeeping (`SipSession::new_inner`), so the two cannot
+/// disagree about which legs are split deliveries.
+pub(crate) fn reentry_marker_means_split(
+    leg: Option<&str>,
+    root_candidate: &str,
+    logical_root: &str,
+) -> bool {
+    if leg == Some("consult") {
+        return true;
+    }
+    let logical = normalize_inherited(logical_root).unwrap_or_else(|| logical_root.to_string());
+    root_candidate != logical
+}
+
 /// Stamp the logical root onto the CC UUI header for a peer-dispatched
 /// trunk leg (the producer side of [`extract_peer_reentry_root`]). The
 /// From marker is the caller's job (it must be on the generated From).
@@ -452,9 +472,19 @@ pub(crate) fn owner_records_the_call(request: &Request) -> bool {
 /// settings hold this lock for the whole test — sibling swaps (negative
 /// assertions in particular) must not interleave.
 #[cfg(test)]
+static SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 pub(crate) fn settings_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    SETTINGS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the settings serial lock is currently held by some thread.
+/// Test-world probe: a parallel test-server build must not re-seed the
+/// process-global settings while a settings-dependent test owns them.
+#[cfg(test)]
+pub(crate) fn settings_test_lock_held() -> bool {
+    SETTINGS_TEST_LOCK.try_lock().is_err()
 }
 
 static SETTINGS: RwLock<SessionIdSettings> = RwLock::new(SessionIdSettings {

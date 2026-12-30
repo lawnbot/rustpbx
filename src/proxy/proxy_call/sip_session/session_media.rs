@@ -115,6 +115,15 @@ impl SipSession {
         )
     }
 
+    /// Mode B fax relay (DEC-6): when the trunk enables `t38_relay`, the
+    /// `m=image` UDPTL m-line is terminated on PBX relay sockets and pumped
+    /// to the far end (the T.30 session runs end to end). Unset strips the
+    /// image m-line from anchored answers (M0 safety — both ends stay on the
+    /// negotiated audio codec).
+    pub(crate) fn image_relay_enabled(&self) -> bool {
+        self.context.dialplan.media.t38_relay == Some(true)
+    }
+
     pub(crate) fn video_caps_from_sdp(&self, sdp: &str) -> Vec<rustrtc::VideoCapability> {
         let proxy_config = self.server.proxy_config.load();
         crate::media::negotiate::MediaNegotiator::video_caps_for_config(
@@ -281,7 +290,7 @@ impl SipSession {
             .collect();
 
         target_leg.pc().set_video_capabilities(target_video_caps.clone());
-        crate::media::leg::ensure_video_sender_for_pc(target_leg.pc(), &target_video_caps[0])?;
+        target_leg.ensure_video_sender(&target_video_caps[0])?;
         if let Some(transceiver) = target_leg
             .pc()
             .get_transceivers()
@@ -701,6 +710,43 @@ impl SipSession {
         // pass-through offer when a trunk opted out. Runs before the offer is
         // cached so every fork of this target sees the same SDP.
         let callee_sdp = callee_sdp.map(|sdp| self.apply_custom_sdp_attr_policy_to_offer(sdp));
+        // Mode B (DEC-6): the bypass callee offer carries the image m-line
+        // rewritten to the CALLEE relay socket, so the far end's UDPTL
+        // datagrams land on the PBX pump.
+        let callee_sdp = if self.image_relay_enabled()
+            && callee_sdp
+                .as_deref()
+                .is_some_and(|sdp| sdp.contains("m=image"))
+        {
+            // The relay bind is async (UDP socket): acquire outside the SDP map.
+            let relay = crate::proxy::proxy_call::sip_session::t38_relay::T38Relay::acquire(
+                &mut self.media.t38_relay,
+                self.cancel_token.child_token(),
+                self.context.dialplan.media.bind_ip.as_deref(),
+            )
+            .await;
+            callee_sdp.map(|sdp| match relay {
+                Ok(relay) => {
+                    let ip = sdp
+                        .lines()
+                        .find(|line| line.starts_with("c=IN IP4 "))
+                        .and_then(|line| line.split("IN IP4 ").nth(1).map(str::to_string))
+                        .unwrap_or_else(|| "0.0.0.0".to_string());
+                    crate::media::negotiate::MediaNegotiator::rewrite_image_relay(
+                        &sdp,
+                        &ip,
+                        relay.callee_port(),
+                    )
+                    .unwrap_or(sdp)
+                }
+                Err(error) => {
+                    warn!(session_id = %self.id, %error, "t38 relay bind failed; offer verbatim");
+                    sdp
+                }
+            })
+        } else {
+            callee_sdp
+        };
         self.media.callee_offer = callee_sdp.clone();
         Ok(callee_sdp.map(|s| s.into_bytes()))
     }
@@ -885,11 +931,53 @@ impl SipSession {
                     .map_err(DownstreamMediaError)?;
             }
             self.ensure_caller_leg().await?;
+            // Mode B (DEC-6): anchored mode keeps the rustrtc-owned media
+            // path; a T.38 re-INVITE there needs a media_bridge-level UDPTL
+            // pump (out of scope — see the fax design notes). The answer
+            // goes back verbatim.
             self.media.answer.clone()
         } else {
             // Pass-through answer: it already carries the callee's custom
             // attributes; the gate only strips them when a trunk opted out.
-            self.apply_custom_sdp_attr_policy_to_answer(Some(callee_sdp_value.clone()), None)
+            // Mode B (DEC-6): rewrite the image m-line to the CALLER relay
+            // socket so the fax machine's UDPTL datagrams land on the pump.
+            let caller_answer =
+                self.apply_custom_sdp_attr_policy_to_answer(Some(callee_sdp_value.clone()), None);
+            if self.image_relay_enabled()
+                && caller_answer
+                    .as_deref()
+                    .is_some_and(|sdp| sdp.contains("m=image"))
+            {
+                let relay = crate::proxy::proxy_call::sip_session::t38_relay::T38Relay::acquire(
+                    &mut self.media.t38_relay,
+                    self.cancel_token.child_token(),
+                    self.context.dialplan.media.bind_ip.as_deref(),
+                )
+                .await;
+                match relay {
+                    Ok(relay) => caller_answer.and_then(|sdp| {
+                        let ip = sdp
+                            .lines()
+                            .find(|line| line.starts_with("c=IN IP4 "))
+                            .and_then(|line| {
+                                line.split("IN IP4 ").nth(1).map(str::to_string)
+                            })
+                            .unwrap_or_else(|| "0.0.0.0".to_string());
+                        crate::media::negotiate::MediaNegotiator::rewrite_image_relay(
+                            &sdp,
+                            &ip,
+                            relay.caller_port(),
+                        )
+                        .or(Some(sdp))
+                    }),
+                    Err(error) => {
+                        warn!(session_id = %self.id, %error, "t38 relay bind failed; answer verbatim");
+                        caller_answer
+                    }
+                }
+            } else {
+                caller_answer
+            }
         };
 
         self.media.callee_answer_sdp = Some(callee_sdp_value);

@@ -9,6 +9,8 @@ use tracing::warn;
 use crate::config::Config;
 use dashmap::DashMap;
 
+pub mod rate_limit;
+
 // ─── Node identity ──────────────────────────────────────────────────────────
 
 /// Pinned node identity — fixed by [`init_instance_identity`] at startup, or
@@ -298,9 +300,39 @@ where
 /// Global active task counter (atomic, no lock contention).
 pub static GLOBAL_TASK_COUNT: AtomicI64 = AtomicI64::new(0);
 
+/// 所有操纵 mock 时钟的测试必须持有此串行锁：
+///
+/// ```ignore
+/// let _g = crate::utils::test_time_lock();
+/// tokio::time::pause();
+/// ```
+///
+/// Cross-crate seam: the cc addon's mock-clock tests hold the SAME lock (a
+/// dependency crate never sees this crate's cfg(test) items — the
+/// 9d0dff0b lesson), so the getter is ungated but doc-hidden.
+#[doc(hidden)]
+pub fn test_time_lock() -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::{Mutex, OnceLock};
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+
+
 /// Per-location active task counter for leak diagnostics.
 static TASK_LOCATIONS: std::sync::LazyLock<DashMap<String, AtomicI64>> =
     std::sync::LazyLock::new(DashMap::new);
+
+/// Snapshot of the per-location alive-task counters (leak diagnostics:
+/// pairs with [`active_task_count`]).
+pub fn task_location_snapshot() -> Vec<(String, i64)> {
+    TASK_LOCATIONS
+        .iter()
+        .map(|e| (e.key().clone(), e.value().load(Ordering::Relaxed)))
+        .collect()
+}
 
 pub struct TaskGuard {
     loc: String,
@@ -783,20 +815,3 @@ mod tests {
     }
 }
 
-/// 测试专用：tokio 的 mock 时钟（`time::pause()/advance()`）是**进程级**
-/// 资源——任何一个测试的暂停/快进都会改变其他并行测试的定时器行为。
-/// 所有操纵 mock 时钟的测试必须持有此串行锁：
-///
-/// ```ignore
-/// let _g = crate::utils::test_time_lock();
-/// tokio::time::pause();
-/// ...
-/// ```
-#[cfg(test)]
-pub fn test_time_lock() -> std::sync::MutexGuard<'static, ()> {
-    use std::sync::{Mutex, OnceLock};
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}

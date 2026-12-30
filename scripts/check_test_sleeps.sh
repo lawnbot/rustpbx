@@ -27,6 +27,7 @@ TEST_SLEEP_BASELINE=(
   "src/addons/cc/tests/helpers/e2e_test_server.rs"
   "src/addons/cc/tests/helpers/test_ua.rs"
   "tests/ivr_e2e/test_inband_dtmf_e2e.rs"
+  "tests/ivr_e2e/test_ivr_bridge_is_not_a_transfer_e2e.rs"
   "tests/proxy_flow/test_amd_e2e.rs"
   "src/call/app/ivr_test.rs"
   "src/call/app/queue_test.rs"
@@ -128,6 +129,9 @@ TEST_SLEEP_BASELINE=(
   # cluster replication settle pacing in a real two-node flow. Convert to
   # wait_until when that harness grows event hooks.
   "tests/proxy_e2e/test_cluster_routing_user_data_e2e.rs"
+  # Absorbed from 0.5.1 (attended pairing confirmed at REFER acceptance):
+  # shared-registry settle pacing in a real two-node flow.
+  "tests/proxy_e2e/test_cluster_attended_pairing_e2e.rs"
 )
 
 violations=0

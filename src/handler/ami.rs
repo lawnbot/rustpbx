@@ -144,6 +144,10 @@ pub fn ami_router(app_state: AppState) -> Router<AppState> {
             &format!("/cluster/event/{}", event_etags::USER_DATA),
             post(cluster_event_user_data),
         )
+        .route(
+            &format!("/cluster/event/{}", event_etags::SECURITY_BAN),
+            post(cluster_event_security_ban),
+        )
         // Owner-routed session user-data ops: a peer that does not host the
         // session forwards `PUT/GET /calls/active/{id}/userdata` here.
         .route("/cluster/set_userdata", post(cluster_set_userdata))
@@ -3060,6 +3064,17 @@ async fn cluster_event_user_data(
     StatusCode::OK.into_response()
 }
 
+async fn cluster_event_security_ban(
+    State(state): State<AppState>,
+    _client: ClientAddr,
+    Json(msg): Json<crate::security::SecurityEvent>,
+) -> Response {
+    if let Some(bans) = state.sip_server().inner.bans.clone() {
+        bans.apply_cluster_event(msg).await;
+    }
+    StatusCode::OK.into_response()
+}
+
 // ── Terminal owner-node cores ──────────────────────────────────────────────
 //
 // These apply a cluster-routed session operation on THIS node's gateway and
@@ -3096,6 +3111,10 @@ pub fn apply_userdata_set_local(
             let status = match e {
                 crate::rwi::SetUserDataError::SessionNotFound => StatusCode::NOT_FOUND,
                 crate::rwi::SetUserDataError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+                // The forwarding layer treats non-404 errors as the owner's
+                // answer; a refusal here is terminal for the root-keyed
+                // write (the forwarding layer cannot fix it either).
+                crate::rwi::SetUserDataError::AdoptedLegKey => StatusCode::CONFLICT,
             };
             (status, serde_json::json!({ "message": e.to_string() }))
         }
@@ -3105,30 +3124,30 @@ pub fn apply_userdata_set_local(
 /// Terminal: read the whole user-data object of a session hosted here.
 ///
 /// A session this node does not host is not found — the answer the set
-/// terminal already gives. An error status is also the only kind of answer an
-/// owner-routed fan-out skips without letting the answering node win: a node
-/// answering an empty object for somebody else's session beats the node
-/// actually hosting it. A hosted session with no object is a different fact
-/// and still reads as an empty object.
-/// Terminal: read the whole user-data object of a session hosted here.
-///
-/// A session this node does not host is not found — the answer the set
-/// terminal already gives. An error status is also the only kind of answer an
-/// owner-routed fan-out skips without letting the answering node win: a node
-/// answering an empty object for somebody else's session beats the node
-/// actually hosting it. A hosted session with no object is a different fact
-/// and still reads as an empty object.
+/// terminal already gives. In the fan-out fallback (owner down / node_id
+/// unmatched), that 404 lets another node win; the owner-routed single-cast
+/// itself passes any owner answer — 404 included — through as final, instead
+/// of probing peers for a node that is actually hosting the call. A hosted
+/// session with no object is a different fact and still reads as an empty
+/// object.
 pub fn apply_userdata_get_local(
     gateway: &RwiGatewayRef,
     session_id: &str,
 ) -> (StatusCode, serde_json::Value) {
-    if !gateway.read().meta_store.contains_key(&session_id.to_string()) {
+    let gw = gateway.read();
+    let Some(meta) = gw.meta_store.get_sync(session_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "message": "Call not found" }),
+        );
+    };
+    if meta.is_adopted_root_key(session_id) {
         return (
             StatusCode::NOT_FOUND,
             serde_json::json!({ "message": "Call not found" }),
         );
     }
-    let data = gateway.read().get_user_data(&session_id.to_string());
+    let data = gw.get_user_data(&session_id.to_string());
     (
         StatusCode::OK,
         serde_json::json!({ "data": serde_json::Value::Object(data) }),
@@ -4439,6 +4458,24 @@ mod cluster_userdata_tests {
         // The session ended and its meta is gone: not found again.
         gateway.write().meta_store.remove("hosted-1");
         let (status, _) = apply_userdata_get_local(&gateway, "hosted-1");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Adopted root-key leg on a peer node must not answer 200 on peer
+        // fan-out (the root's userdata lives on the home node).
+        gateway.write().meta_store.insert(
+            "adopted-1".to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some("adopted-1".to_string()),
+                child_leg_role: Some("agent".to_string()),
+                ..Default::default()
+            },
+        );
+        gateway.write().install_dispatch_snapshot(
+            &"adopted-1".to_string(),
+            "priv-1",
+            serde_json::json!({"agent_side": true}),
+        );
+        let (status, _) = apply_userdata_get_local(&gateway, "adopted-1");
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

@@ -375,21 +375,14 @@ pub(super) async fn persist_call_record_batch_with_cipher(
 }
 
 fn is_foreign_key_violation(error: &anyhow::Error) -> bool {
-    use sea_orm::{DbErr, RuntimeErr::SqlxError};
-
-    let Some(DbErr::Exec(SqlxError(error)) | DbErr::Query(SqlxError(error))) =
-        error.downcast_ref::<DbErr>()
-    else {
-        return false;
-    };
     error
-        .as_database_error()
-        .map(|e| {
-            // SQLite: FOREIGN KEY constraint failed; MySQL: a foreign key
-            // constraint fails (insert child row / delete parent row).
-            e.code().as_deref() == Some("787") || e.code().as_deref() == Some("1452")
+        .downcast_ref::<sea_orm::DbErr>()
+        .is_some_and(|db_err| {
+            matches!(
+                db_err.sql_err(),
+                Some(sea_orm::SqlErr::ForeignKeyConstraintViolation(_))
+            )
         })
-        .unwrap_or(false)
 }
 
 fn has_any_fk_id(records: &[CallRecord]) -> bool {
@@ -718,32 +711,48 @@ pub async fn append_call_trace(
         let events = events;
         Box::pin(async move {
             if let Some(cipher) = cipher {
-                let mut items = match metadata.get("trace") {
+                let restored = match metadata.get("trace") {
                     Some(serde_json::Value::String(text)) if cipher.is_encoded(text) => {
                         let decoded = match cipher.decode(text).await {
                             Ok(decoded) => decoded,
-                            Err(err) => {
+                            Err(error) => {
                                 tracing::warn!(
                                     call_id,
-                                    %err,
-                                    "trace append skipped: cipher could not decode existing trace envelope"
+                                    %error,
+                                    "trace append dropped: the sealed trace could not be decoded"
                                 );
                                 return Ok(metadata);
                             }
                         };
                         match serde_json::from_str::<serde_json::Value>(&decoded) {
-                            Ok(serde_json::Value::Array(items)) => items,
-                            _ => {
+                            Ok(value) => Some(value),
+                            Err(error) => {
                                 tracing::warn!(
                                     call_id,
-                                    "trace append skipped: decoded trace envelope is not a JSON array"
+                                    %error,
+                                    "trace append dropped: the decoded trace is not valid JSON"
                                 );
                                 return Ok(metadata);
                             }
                         }
                     }
-                    Some(serde_json::Value::Array(items)) => items.clone(),
-                    Some(_) => {
+                    Some(array @ serde_json::Value::Array(_)) => Some(array.clone()),
+                    Some(other) => {
+                        let other = other.clone();
+                        if let Some(map) = metadata.as_object_mut() {
+                            map.insert("trace".to_string(), other);
+                        }
+                        return Ok(metadata);
+                    }
+                    None => None,
+                };
+                let mut items = match restored {
+                    Some(serde_json::Value::Array(items)) => items,
+                    Some(other) => {
+                        tracing::warn!(
+                            call_id,
+                            "trace append dropped: the decoded trace is not an array ({other})"
+                        );
                         return Ok(metadata);
                     }
                     None => Vec::new(),
@@ -764,19 +773,23 @@ pub async fn append_call_trace(
                 }
                 return Ok(metadata);
             }
-            // Disabled posture: plain array append. Leave non-array values
-            // (e.g. an encrypted envelope from an enabled node or hand-edited
-            // metadata) untouched instead of overwriting them.
+            // Disabled posture: plain array append. A sealed trace here means
+            // the persisting saver runs with a cipher this caller lacks —
+            // appending would destroy the history and downgrade it to
+            // plaintext, so the events are dropped with a warn instead (case
+            // 096: 19 trace events became 1 recording event).
             let mut items = match metadata.get("trace") {
-                None => Vec::new(),
                 Some(serde_json::Value::Array(items)) => items.clone(),
-                Some(_) => {
+                Some(serde_json::Value::String(text))
+                    if text.starts_with(rustpbx_crypto::ENVELOPE_PREFIX) =>
+                {
                     tracing::warn!(
                         call_id,
-                        "trace append skipped: existing metadata.trace is not an array"
+                        "trace append dropped: the row's trace is sealed but this caller has no field cipher"
                     );
                     return Ok(metadata);
                 }
+                _ => Vec::new(),
             };
             items.extend(events.iter().cloned());
             if let Some(map) = metadata.as_object_mut() {
@@ -824,7 +837,7 @@ pub(crate) async fn persist_call_records_waiting(
         .await
 }
 
-pub(crate) async fn persist_call_records_waiting_with_cipher(
+pub async fn persist_call_records_waiting_with_cipher(
     db: &DatabaseConnection,
     records: &[CallRecord],
     owner_wait: Duration,
@@ -1033,6 +1046,53 @@ async fn upsert_call_record_models(
     }
 
     Ok(())
+}
+
+/// Re-ingest one overflowed CDR into `rustpbx_call_records` unless a row
+/// with the same call_id already exists. Returns whether a row was written.
+///
+/// Replay must never overwrite: the overflow file is the snapshot taken at
+/// save-failure time and lacks later write-backs (recording_url, trace) — a
+/// pre-existing row means the call's row was written after all, and the
+/// fresher data must win. `ON CONFLICT DO NOTHING` keeps the claim atomic
+/// against a peer node replaying its own overflow copy of the same carried
+/// call.
+pub(crate) async fn insert_call_record_if_absent(
+    db: &DatabaseConnection,
+    record: &CallRecord,
+    cipher: &dyn FieldCipher,
+) -> anyhow::Result<bool> {
+    use rustpbx_models::call_record::{Column, Entity};
+    let records = std::slice::from_ref(record);
+    let enciphered = encipher_cdr_fields(records, cipher).await?;
+    let model = build_active_model(record, None, &enciphered[0]);
+    let exec = |model| async {
+        match Entity::insert(model)
+            .on_conflict_do_nothing_on([Column::CallId])
+            .exec_without_returning(db)
+            .await
+        {
+            Ok(sea_orm::TryInsertResult::Inserted(inserted)) => Ok(inserted > 0),
+            Ok(sea_orm::TryInsertResult::Conflicted | sea_orm::TryInsertResult::Empty) => {
+                Ok(false)
+            }
+            Err(e) => Err(anyhow::Error::from(e)),
+        }
+    };
+    match exec(model).await {
+        Ok(inserted) => Ok(inserted),
+        Err(e) if is_foreign_key_violation(&e) && has_any_fk_id(records) => {
+            tracing::warn!(
+                call_id = %record.call_id,
+                error = %e,
+                "fallback replay hit FK violation; validating FK referents and retrying"
+            );
+            let valid_fks = ValidatedFkIds::resolve(db, records).await;
+            let retry_model = build_active_model(record, Some(&valid_fks), &enciphered[0]);
+            exec(retry_model).await
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Wait until the rows of `records` exist — the nodes that minted their call

@@ -296,8 +296,22 @@ impl RwiCommandProcessor {
         } else {
             None
         };
+        // An adopted root-key leg lives in `call_registry` under the root's
+        // session id, but its root-keyed userdata belongs to the root's owner
+        // node — match `call_control::route_userdata_to_owner` and route it to
+        // the owner instead of running locally.
+        let adopted_userdata = matches!(
+            command,
+            RwiCommandPayload::GetUserData { .. } | RwiCommandPayload::SetUserData { .. }
+        ) && routable_call_id.as_deref().is_some_and(|call_id| {
+            self.gateway
+                .read()
+                .meta_store
+                .get_sync(call_id)
+                .is_some_and(|meta| meta.is_adopted_root_key(call_id))
+        });
         if let Some(call_id) = routable_call_id
-            && !self.call_registry.get_handle(&call_id).is_some()
+            && (adopted_userdata || self.call_registry.get_handle(&call_id).is_none())
             && self.sip_server.as_ref().is_some_and(|s| !s.cluster_peers.is_empty())
         {
             return self.forward_session_op(&call_id, command).await;
@@ -2400,19 +2414,16 @@ impl RwiCommandProcessor {
             .ok_or_else(|| CommandError::CallNotFound(call_id.to_string()))
     }
 
-    /// Route an owner-routed op: `Local` = the session is hosted here (apply
-    /// locally), `Forwarded` = the owner answered. Registry unavailability is
-    /// a retryable `CommandFailed`, never a misleading "call not found".
+    /// Route an owner-routed op to the session's owning node: `Local` = apply
+    /// locally (single node, owner is self, or registry miss), `Forwarded` =
+    /// the owner answered. Callers (`process_command`) have already decided
+    /// that this command should not short-circuit locally.
     async fn route_to_owner(
         &self,
         call_id: &str,
         op: &impl crate::proxy::cluster_forward::OwnerRoutedOp,
     ) -> Result<RoutedOutcome, CommandError> {
-        let hosted_locally = self.call_registry.get_handle(call_id).is_some();
         let cluster_server = self.sip_server.as_ref().filter(|s| !s.cluster_peers.is_empty());
-        if hosted_locally {
-            return Ok(RoutedOutcome::Local);
-        }
         let Some(server) = cluster_server else {
             // Single node (or no server context, e.g. unit tests): the local
             // apply is the only truth.
@@ -2426,13 +2437,14 @@ impl RwiCommandProcessor {
             .clone()
             .unwrap_or_else(|| crate::config::DEFAULT_AMI_PATH.to_string());
         match crate::proxy::cluster_forward::routed_op_on_owner(
-            &server.session_registry,
+            &server.forward_registry,
             &server.cluster_peers,
             self_node_id.as_deref(),
             &ami_path,
             &server.http_client,
             call_id,
             op,
+            crate::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
         )
         .await
         {
@@ -2452,12 +2464,28 @@ impl RwiCommandProcessor {
         }
     }
 
-    /// Local (non-forwarded) userdata op — the previous inline behavior.
+    /// Terminal local userdata op — strictly non-forwarding (loop-safe).
+    ///
+    /// An ADOPTED leg hosting the root's id must NOT serve or mutate
+    /// root-keyed userdata locally: `process_command` routes it to the owner
+    /// when a cluster is configured, and reaching this terminal fails closed.
     fn userdata_op_local(
         &self,
         call_id: &str,
         op: crate::proxy::cluster_forward::UserdataOp,
     ) -> Result<CommandResult, CommandError> {
+        if self
+            .gateway
+            .read()
+            .meta_store
+            .get_sync(call_id)
+            .is_some_and(|meta| meta.is_adopted_root_key(call_id))
+        {
+            return Err(CommandError::CommandFailed(format!(
+                "call '{call_id}' resolves to this node only through an adopted leg; \
+                 its userdata lives on the owner node"
+            )));
+        }
         match op {
             crate::proxy::cluster_forward::UserdataOp::Set(data) => {
                 let Some(map) = data.as_object().cloned() else {
@@ -2479,7 +2507,8 @@ impl RwiCommandProcessor {
                         crate::rwi::SetUserDataError::SessionNotFound => {
                             CommandError::CallNotFound(call_id.to_string())
                         }
-                        crate::rwi::SetUserDataError::TooLarge { .. } => {
+                        crate::rwi::SetUserDataError::TooLarge { .. }
+                        | crate::rwi::SetUserDataError::AdoptedLegKey => {
                             CommandError::CommandFailed(e.to_string())
                         }
                     }
@@ -4403,6 +4432,184 @@ mod tests {
     use super::*;
     use crate::call::domain::{ReferNotifyEvent, ReferNotifyEventType};
     use crate::proxy::tests::common::create_test_server;
+    use crate::rwi::RwiGateway;
+
+    /// §RWI GET: an ADOPTED leg hosting the root's id must NOT serve
+    /// root-keyed userdata from the leg's private snapshot — a
+    /// `call.get_userdata` for the root id on the agent node must not
+    /// return the agent-side view (review: reads must return the MAIN
+    /// call's object). Without a cluster server the route cannot forward,
+    /// so the command fails closed with a clear error; a cluster node
+    /// forwards to the owner instead.
+    #[tokio::test]
+    async fn rwi_get_userdata_on_an_adopted_leg_node_does_not_return_the_leg_snapshot() {
+        let gateway: RwiGatewayRef = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+        let processor = RwiCommandProcessor::new(
+            Arc::new(ActiveProxyCallRegistry::new()),
+            gateway.clone(),
+            Arc::new(ConferenceManager::new()),
+        );
+        let root = "adopted-get-call";
+        gateway.write().meta_store.insert(
+            root.to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some(root.to_string()),
+                child_leg_role: Some("agent".to_string()),
+                ..Default::default()
+            },
+        );
+        // The leg's dispatched snapshot (installed by the carry, then
+        // shadowed by a late replica of the root's object — the exact
+        // shared-key state the snapshot fix exists to prevent serving).
+        gateway.write().apply_remote_user_data(
+            &root.to_string(),
+            Some(serde_json::json!({"agent_side": true})),
+        );
+
+        let result = processor
+            .userdata_op_local(root, crate::proxy::cluster_forward::UserdataOp::Get);
+
+        match result {
+            Ok(CommandResult::UserData { user_data }) => panic!(
+                "the adopted leg's snapshot must not be served as the root's userdata: {user_data}"
+            ),
+            Ok(other) => panic!("expected the command to fail closed, got {other:?}"),
+            Err(_) => {
+                // Fail-closed: without a cluster route this node cannot
+                // produce the main call's object.
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rwi_userdata_on_live_adopted_leg_forwards_to_owner_and_preserves_response_shape() {
+        use axum::{Json, Router, routing::post};
+        use crate::proxy::active_call_registry::{ActiveProxyCallEntry, ActiveProxyCallStatus};
+
+        let owner_router = Router::new().route(
+            "/ami/v1/cluster/session_op",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let cmd: RwiCommandPayload =
+                    serde_json::from_value(body["command"].clone()).unwrap();
+                match cmd {
+                    RwiCommandPayload::GetUserData { .. } => Json(serde_json::json!({
+                        "ok": true,
+                        "result": CommandResult::UserData {
+                            user_data: serde_json::json!({"owner_side": true}),
+                        },
+                    })),
+                    RwiCommandPayload::SetUserData { .. } => Json(serde_json::json!({
+                        "ok": true,
+                        "result": CommandResult::Success,
+                    })),
+                    other => panic!("unexpected forwarded command: {other:?}"),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_port = listener.local_addr().unwrap().port();
+        let peer_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, owner_router).await;
+        });
+
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(crate::config::Config {
+                database_url: "sqlite::memory:".into(),
+                cluster: Some(crate::config::ClusterConfig {
+                    peers: vec![crate::config::ClusterPeer {
+                        addr: "127.0.0.1".to_string(),
+                        sip_port: peer_port,
+                        ami_port: peer_port,
+                    }],
+                    session_registry_backend: "memory".into(),
+                    ..Default::default()
+                }),
+                rwi: Some(Default::default()),
+                ..Default::default()
+            })
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let server = app.sip_server().inner.clone();
+        let gateway = server
+            .rwi_gateway
+            .as_ref()
+            .expect("config.rwi wires the gateway")
+            .clone();
+
+        const ROOT: &str = "adopted-live-rwi-call";
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        server.active_call_registry.upsert(
+            ActiveProxyCallEntry {
+                session_id: ROOT.into(),
+                caller: None,
+                callee: None,
+                direction: "inbound".into(),
+                started_at: chrono::Utc::now(),
+                answered_at: None,
+                status: ActiveProxyCallStatus::Talking,
+            },
+            SipSessionHandle::new_for_test(ROOT, tx),
+        );
+        gateway.write().meta_store.insert(
+            ROOT.to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some(ROOT.to_string()),
+                child_leg_role: Some("agent".to_string()),
+                ..Default::default()
+            },
+        );
+        gateway.write().apply_remote_user_data(
+            &ROOT.to_string(),
+            Some(serde_json::json!({"agent_side": true})),
+        );
+        server
+            .session_registry
+            .register(&crate::call::runtime::session_registry::SessionInfo::new(
+                ROOT,
+                format!("127.0.0.1:{peer_port}"),
+            ))
+            .await
+            .unwrap();
+
+        let processor = RwiCommandProcessor::new(
+            server.active_call_registry.clone(),
+            gateway.clone(),
+            Arc::new(ConferenceManager::new()),
+        )
+        .with_sip_server(server.clone());
+
+        let get_res = processor
+            .process_command(RwiCommandPayload::GetUserData {
+                call_id: ROOT.to_string(),
+            })
+            .await
+            .expect("adopted leg GetUserData must forward to owner");
+        match get_res {
+            CommandResult::UserData { user_data } => {
+                assert_eq!(user_data, serde_json::json!({"owner_side": true}));
+            }
+            other => panic!("expected CommandResult::UserData, got {other:?}"),
+        }
+
+        let mut data = serde_json::Map::new();
+        data.insert("k".to_string(), serde_json::json!("v"));
+        let set_res = processor
+            .process_command(RwiCommandPayload::SetUserData {
+                call_id: ROOT.to_string(),
+                data,
+            })
+            .await
+            .expect("adopted leg SetUserData must forward to owner");
+        assert!(
+            matches!(set_res, CommandResult::Success),
+            "expected CommandResult::Success, got {set_res:?}"
+        );
+
+        peer_task.abort();
+        app.token().cancel();
+    }
 
     #[tokio::test]
     async fn transfer_listener_drop_removes_own_sender_and_preserves_other_listeners() {

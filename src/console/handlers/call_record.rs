@@ -342,15 +342,7 @@ pub async fn export_call_records_csv(
         .into_response()
 }
 
-/// RFC4180: quote fields containing comma, quote, or newline; double any
-/// embedded quotes.
-fn csv_escape(value: &str) -> String {
-    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
-    }
-}
+use super::reports::csv_escape;
 
 async fn resolve_call_record_by_id_or_call_id(
     db: &sea_orm::DatabaseConnection,
@@ -6236,6 +6228,8 @@ mod cipher_view_tests {
                 channel_capacity: 16,
                 batch_size: 8,
                 track_queue_latency: false,
+                fallback_replay_interval_secs: 0,
+                fallback_replay_batch: 1,
                 storage: crate::config::CallRecordStorageConfig::Local {
                     root: dir.path().to_string_lossy().into_owned(),
                 },
@@ -6514,6 +6508,8 @@ mod cipher_view_tests {
             channel_capacity: 16,
             batch_size: 8,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: crate::config::CallRecordStorageConfig::Local {
                 root: dir.path().to_string_lossy().into_owned(),

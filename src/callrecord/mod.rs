@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 pub mod database;
+pub mod fallback_replay;
 pub mod overflow;
 pub mod recording_artifacts;
 pub mod recording_upload;
@@ -745,6 +746,26 @@ async fn collect_record_json_values(
         }
         _ => {}
     }
+    // `legTimeline` rides with the metadata bag: the database row seals the
+    // whole column (its events carry raw SIP URIs), so the file — which has
+    // no SQL consumers — must not ship them in plaintext either (review
+    // 2026-12-17 P1-3).
+    match value.get("legTimeline") {
+        Some(serde_json::Value::Object(object)) if encode => {
+            if object
+                .get("events")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|events| !events.is_empty())
+            {
+                let blob = serde_json::to_string(value.get("legTimeline").expect("legTimeline"))?;
+                batch.push(("legTimeline".to_string(), blob));
+            }
+        }
+        Some(serde_json::Value::String(text)) if cipher.is_encoded(text) => {
+            batch.push(("legTimeline".to_string(), text.clone()));
+        }
+        _ => {}
+    }
     Ok(batch)
 }
 
@@ -785,6 +806,22 @@ async fn apply_record_json_values(
                 match serde_json::from_str::<serde_json::Value>(&applied) {
                     Ok(parsed) => *slot = parsed,
                     Err(_) => tracing::warn!("cipher returned a non-object metadata blob"),
+                }
+            }
+            ("legTimeline", Some(slot)) if encode && slot.is_object() => {
+                // Same contract as the metadata bag: an enveloped blob
+                // replaces the object; a degraded write leaves the object in
+                // place so the file still parses as a `CallRecord`.
+                if cipher.is_encoded(&applied) {
+                    *slot = serde_json::Value::String(applied);
+                } else if cipher.on_encode_error() == rustpbx_crypto::OnEncodeError::Mask {
+                    mask_string_leaves(slot, &rustpbx_crypto::masking::DefaultMasker);
+                }
+            }
+            ("legTimeline", Some(slot)) if !encode && slot.is_string() => {
+                match serde_json::from_str::<serde_json::Value>(&applied) {
+                    Ok(parsed) => *slot = parsed,
+                    Err(_) => tracing::warn!("cipher returned a non-object legTimeline blob"),
                 }
             }
             (_, Some(slot)) if slot.is_string() => *slot = serde_json::Value::String(applied),
@@ -1077,6 +1114,27 @@ pub struct CallRecordManager {
     receiver: CallRecordReceiver,
     saver: Box<dyn CallRecordSaver>,
     hooks: Vec<Box<dyn CallRecordHook>>,
+    /// Publishes the queue/processing state for the post-drain artifact
+    /// flush (`crate::shutdown::flush_artifacts`) — see [`FlushState`].
+    flush_tx: tokio::sync::watch::Sender<FlushState>,
+}
+
+/// A snapshot of the manager's queue/processing state, published while
+/// serving and observed by the post-drain artifact flush. Settled =
+/// `pending == 0 && !batch_active` sustained for the flush quiet window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FlushState {
+    /// Records still queued (received but not yet picked up into a batch).
+    pub pending: usize,
+    /// A batch is being processed right now — saver + hooks, which is
+    /// where the slow S3 uploads live.
+    pub batch_active: bool,
+}
+
+impl FlushState {
+    pub fn observe(&self) -> u64 {
+        (self.pending + usize::from(self.batch_active)) as u64
+    }
 }
 
 pub struct CallRecordManagerBuilder {
@@ -1186,10 +1244,19 @@ impl CallRecordManagerBuilder {
         let (sender, receiver) = tokio::sync::mpsc::channel(channel_capacity);
         let track_queue_latency = config.as_ref().is_some_and(|c| c.track_queue_latency);
         let overflow: Option<Arc<dyn CallRecordOverflowHandler>> = overflow_handler.or_else(|| {
-            config
-                .as_ref()
-                .and_then(LocalFileOverflowHandler::from_config)
-                .map(|h| h as Arc<dyn CallRecordOverflowHandler>)
+            let from_config = |c: &CallRecordConfig| {
+                LocalFileOverflowHandler::from_config(c)
+                    .map(|h| h as Arc<dyn CallRecordOverflowHandler>)
+            };
+            match config.as_ref() {
+                // Explicit config wins: a Some(dir) enables the archive,
+                // None / empty string disables it (read-only filesystems).
+                Some(c) => from_config(c),
+                // No [callrecord] section at all: the default archive
+                // directory still applies so an overloaded database never
+                // loses the record.
+                None => from_config(&CallRecordConfig::default()),
+            }
         });
         let saver: Box<dyn CallRecordSaver> = match config.map(|c| c.storage) {
             // No [callrecord] section → default: database → rustpbx_call_records
@@ -1338,6 +1405,7 @@ impl CallRecordManagerBuilder {
             receiver,
             saver,
             hooks,
+            flush_tx: tokio::sync::watch::channel(FlushState::default()).0,
         })
     }
 }
@@ -2061,6 +2129,14 @@ pub(crate) fn stamp_node_identity(record: &mut CallRecord) {
 }
 
 impl CallRecordManager {
+    /// A watch receiver mirroring the manager's [`FlushState`]. Clone it
+    /// BEFORE handing the manager to `serve()` (which consumes `self`);
+    /// the artifact flush closure observes it for a sustained
+    /// `is_settled()` window.
+    pub fn flush_state(&self) -> tokio::sync::watch::Receiver<FlushState> {
+        self.flush_tx.subscribe()
+    }
+
     pub async fn serve(self) {
         let CallRecordManager {
             batch_size,
@@ -2073,6 +2149,7 @@ impl CallRecordManager {
             mut receiver,
             saver,
             hooks,
+            flush_tx,
         } = self;
         // Drop the manager's own sender handle so the channel closes naturally
         // once all external producers (AppState/SipServer on shutdown + active
@@ -2123,6 +2200,13 @@ impl CallRecordManager {
                         receiver_closed = true;
                         continue;
                     }
+                    // Publish "batch active" before the (possibly slow)
+                    // saver + hook processing, so the artifact flush
+                    // observer never mistakes a mid-upload batch for idle.
+                    let _ = flush_tx.send(FlushState {
+                        pending: receiver.len(),
+                        batch_active: true,
+                    });
 
                     if track_queue_latency {
                         let now = Instant::now();
@@ -2150,7 +2234,8 @@ impl CallRecordManager {
                     let save_started = Instant::now();
                     let save_result = save_with_retry(saver, &mut records).await;
                     let save_elapsed = save_started.elapsed();
-                    let save_succeeded = match save_result {
+                    let save_failed = save_result.is_err();
+                    match save_result {
                         Ok(file_names) => {
                             crate::metrics::cdr::pushed(records.len() as u64);
                             if file_names.len() != records.len() {
@@ -2199,32 +2284,46 @@ impl CallRecordManager {
                                 Some(detail),
                                 crate::db_report::THROTTLE_COOLDOWN,
                             );
-                            if let Some(overflow) = overflow {
-                                let count = records.len();
-                                for mut record in records.drain(..) {
-                                    stamp_node_identity(&mut record);
-                                    overflow.on_overflow(record);
-                                }
-                                warn!(
-                                    batch_size = count,
-                                    reason = "save_failed",
-                                    "CallRecordManager routed failed batch to overflow handler"
-                                );
-                            }
                             false
                         }
                     };
 
-                    if !save_succeeded {
-                        continue;
-                    }
-
                     let completed_started = Instant::now();
+
+                    // The completed hooks run for save-failed records too:
+                    // recording archive/upload and their failure markers are
+                    // database-independent and self-heal through the retry
+                    // worker, while the hook-internal row write-backs are
+                    // gated off by the saver's `DatabaseSaveFailed` stamp.
+                    // They run BEFORE the overflow drain so the archived
+                    // snapshot carries their metadata side-effects.
                     for hook in hooks {
                         if let Err(e) = hook.on_record_completed(&mut records).await {
                             warn!(batch_size = records.len(), "CallRecordHook failed: {}", e);
                         }
                     }
+                    if save_failed
+                        && let Some(overflow) = overflow
+                    {
+                        let count = records.len();
+                        for mut record in records.drain(..) {
+                            stamp_node_identity(&mut record);
+                            overflow.on_overflow(record);
+                        }
+                        warn!(
+                            batch_size = count,
+                            reason = "save_failed",
+                            "CallRecordManager routed failed batch to overflow handler"
+                        );
+                    }
+
+                    // Batch fully processed (saver + all hooks — including
+                    // the slow media uploads): publish idle so the artifact
+                    // flush can observe a settled window.
+                    let _ = flush_tx.send(FlushState {
+                        pending: receiver.len(),
+                        batch_active: false,
+                    });
                     let completed_elapsed = completed_started.elapsed();
                     let total_elapsed = started_at.elapsed();
                     if total_elapsed >= Duration::from_millis(200) {
@@ -2259,6 +2358,15 @@ impl CallRecordManager {
             }
             overflow.flush();
         }
+        // Terminal state: whatever the exit path (queue drained, or the 5s
+        // shutdown cap broke out with pending left), publish idle + drop
+        // the sender so flush observers settle instead of waiting on a
+        // frozen busy snapshot for the whole budget.
+        let _ = flush_tx.send(FlushState {
+            pending: receiver.len(),
+            batch_active: false,
+        });
+        drop(flush_tx);
         info!(pending = receiver.len(), "CallRecordManager exiting");
     }
 }

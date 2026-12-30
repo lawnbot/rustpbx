@@ -40,13 +40,13 @@ fn make_record() -> CallRecord {
     }
 }
 
-async fn in_memory_db() -> DatabaseConnection {
+pub(crate) async fn in_memory_db() -> DatabaseConnection {
     crate::models::connect_db("sqlite::memory:", None)
         .await
         .unwrap()
 }
 
-async fn count_rows(db: &DatabaseConnection, table: &str) -> i64 {
+pub(crate) async fn count_rows(db: &DatabaseConnection, table: &str) -> i64 {
     use sea_orm::{ConnectionTrait, Statement};
     let backend = db.get_database_backend();
     let result = db
@@ -828,6 +828,8 @@ async fn test_database_saver_without_url_needs_main_db() {
             channel_capacity: 2048,
             batch_size: 64,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Database {
                 database_url: None,
@@ -877,6 +879,8 @@ async fn test_local_config_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Local { root: root.clone() },
         })
@@ -905,6 +909,8 @@ async fn test_builder_uses_configured_channel_and_batch_settings() {
             channel_capacity: 17,
             batch_size: 3,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Local {
                 root: tmp.path().to_string_lossy().into_owned(),
@@ -927,6 +933,8 @@ async fn test_http_config_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Http {
                 url: "http://127.0.0.1:1/cdr".to_string(),
@@ -963,6 +971,8 @@ async fn test_s3_config_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::S3 {
                 vendor: crate::config::S3Vendor::Minio,
@@ -994,6 +1004,8 @@ async fn test_database_with_url_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Database {
                 database_url: Some("sqlite::memory:".to_string()),
@@ -1029,6 +1041,8 @@ async fn test_local_saver_does_not_write_to_db() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Local { root: root.clone() },
         })
@@ -1222,51 +1236,6 @@ async fn test_save_with_http_with_media() {
 
 #[tokio::test]
 async fn test_save_with_http_with_custom_headers() {
-    let mut headers = HashMap::new();
-    headers.insert("Authorization".to_string(), "Bearer test_token".to_string());
-    headers.insert("Vendor-Custom-Header".to_string(), "test_value".to_string());
-
-    let record = CallRecord {
-        call_id: "test_call_headers_789".to_string(),
-        start_time: Utc::now(),
-        end_time: Utc::now(),
-        caller: "+1234567890".to_string(),
-        callee: "+0987654321".to_string(),
-        status_code: 200,
-        hangup_reason: Some(CallRecordHangupReason::ByCaller),
-        ..Default::default()
-    };
-
-    let url = "http://httpbin.org/post".to_string();
-
-    let result = HttpCallRecordSaver {
-        storage: crate::storage::Storage::from_http(crate::storage::HttpUploadConfig {
-            url,
-            headers: Some(headers),
-            body_field: Some("calllog.json".to_string()),
-            ..Default::default()
-        })
-        .unwrap(),
-        cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher),
-    }
-    .save(std::slice::from_ref(&record))
-    .await;
-
-    if result.is_ok() {
-        println!(
-            "HTTP upload with headers test passed: {:?}",
-            result.unwrap()
-        );
-    } else {
-        println!(
-            "HTTP upload with headers test failed (expected if no internet): {:?}",
-            result.err()
-        );
-    }
-}
-
-#[tokio::test]
-async fn test_save_with_s3_like_with_custom_headers() {
     let mut headers = HashMap::new();
     headers.insert("Authorization".to_string(), "Bearer test_token".to_string());
     headers.insert("Vendor-Custom-Header".to_string(), "test_value".to_string());
@@ -3934,7 +3903,7 @@ async fn enabled_cipher_end_to_end_normal_flow() {
 }
 
 #[tokio::test]
-async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() {
+async fn test_save_failure_routes_batch_to_overflow_and_completed_hooks_still_run() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3988,6 +3957,7 @@ async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() 
             enriched: enriched.clone(),
             completed: completed.clone(),
         })],
+        flush_tx: tokio::sync::watch::channel(FlushState::default()).0,
     };
 
     let mut r1 = make_record();
@@ -4023,8 +3993,8 @@ async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() 
     assert_eq!(enriched.load(Ordering::SeqCst), 2);
     assert_eq!(
         completed.load(Ordering::SeqCst),
-        0,
-        "on_record_completed must not run for records that failed to save"
+        2,
+        "completed hooks still run for save-failed records: the recording chain must stay intact; their row write-backs are gated off by DatabaseSaveFailed"
     );
 
     let captured = overflow.0.lock().unwrap();
@@ -4482,128 +4452,319 @@ async fn mysql_composes_concurrent_postcall_metadata_updates() {
     assert!(restored_trace.as_array().unwrap().len() >= 2);
 }
 
-/// Regression test for #2: an unwired caller (cipher = None) appending a trace
-/// event to a row whose `metadata["trace"]` is already a sealed envelope must
-/// never wipe the encrypted trace and replace it with a plaintext array.
+// ── Trace append × cipher cross shapes (case 096, 2026-12-17) ───────────
+//
+// The saver seals the whole `metadata.trace` array as one envelope; the
+// recording upload hook appends to that row afterwards and may run without
+// the cipher or against a decode it cannot open. The history must survive
+// every cross shape: a cipherless caller degrades to a no-op, an
+// undecodable trace is never rebuilt over, and the happy path appends and
+// re-seals.
+
+/// Decode returns the stored text verbatim while encode still seals: the
+/// row's trace cannot be opened, which must not turn into a rebuild from
+/// an empty array.
+struct GarbageDecodeCipher;
+
+#[async_trait::async_trait]
+impl rustpbx_crypto::FieldCipher for GarbageDecodeCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
+    async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values.iter().map(|v| format!("e1.cdr.{v}")).collect())
+    }
+
+    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values.iter().map(|v| v.to_string()).collect())
+    }
+}
+
+/// Persist a row whose trace the saver has sealed, and return the sealed
+/// string exactly as stored.
+async fn sealed_trace_row(db: &DatabaseConnection, call_id: &str) -> String {
+    let mut record = make_record();
+    record.call_id = call_id.to_string();
+    record.details.metadata = Some(HashMap::from([(
+        "trace".to_string(),
+        serde_json::json!([
+            {"kind": "dialplan", "ts": 0},
+            {"kind": "answer", "ts": 15},
+            {"kind": "end", "ts": 27000},
+        ]),
+    )]));
+    crate::callrecord::database::persist_call_records_with_cipher(
+        db,
+        std::slice::from_ref(&record),
+        OpaqueCdrCipher::new().as_ref(),
+    )
+    .await
+    .unwrap();
+    let row = CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq(call_id))
+        .one(db)
+        .await
+        .unwrap()
+        .expect("row persisted");
+    row.metadata.expect("metadata present")["trace"]
+        .as_str()
+        .expect("trace sealed as one envelope string")
+        .to_string()
+}
+
+async fn stored_trace_value(db: &DatabaseConnection, call_id: &str) -> serde_json::Value {
+    CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq(call_id))
+        .one(db)
+        .await
+        .unwrap()
+        .expect("row persisted")
+        .metadata
+        .expect("metadata present")["trace"]
+        .clone()
+}
+
+/// Case 096: the recording upload hook ran without the field cipher while
+/// the saver had sealed the trace — the append treated the envelope string
+/// as "no trace yet" and wrote a fresh one-event array over 19 events.
+/// A cipherless caller must degrade to a no-op, never clobber.
 #[tokio::test]
-async fn append_call_trace_without_cipher_must_not_wipe_sealed_trace() {
-    use rustpbx_crypto::FieldCipher;
+async fn append_call_trace_without_a_cipher_keeps_a_sealed_trace() {
     let db = in_memory_db().await;
     create_call_record_table(&db, "rustpbx_call_records")
         .await
         .unwrap();
+    let call_id = "trace-append-nocipher";
+    let sealed = sealed_trace_row(&db, call_id).await;
 
-    let mut record = make_record();
-    record.call_id = "trace-wipe-no-cipher".to_string();
-    record.details.metadata = Some(HashMap::from([(
-        "trace".to_string(),
-        serde_json::json!([
-            {"kind": "Answer", "message": "Call answered", "detail": {"callee": "13812348000"}}
-        ]),
-    )]));
-
-    crate::callrecord::database::persist_call_records_with_cipher(
-        &db,
-        std::slice::from_ref(&record),
-        &RoundTripCipher,
-    )
-    .await
-    .unwrap();
-
-    // Simulate an unwired post-call writer calling append_call_trace with cipher = None.
     crate::callrecord::database::append_call_trace(
         &db,
-        &record.call_id,
-        vec![serde_json::json!({"kind": "Recording", "message": "upload done"})],
+        call_id,
+        vec![serde_json::json!({"kind": "recording", "ts": 27645})],
         None,
     )
     .await
     .unwrap();
 
-    let row = CallRecordEntity::find()
-        .filter(crate::models::call_record::Column::CallId.eq(&record.call_id))
-        .one(&db)
-        .await
-        .unwrap()
-        .expect("row");
-    let raw_trace = row.metadata.as_ref().unwrap().get("trace").unwrap();
-    assert!(
-        raw_trace.as_str().is_some_and(|s| RoundTripCipher.is_encoded(s)),
-        "sealed trace envelope was wiped/downgraded to plaintext: {raw_trace}"
-    );
-
-    let mut models = vec![row];
-    crate::callrecord::decipher_call_record_models(&mut models, &RoundTripCipher).await;
-    let restored = models[0].metadata.as_ref().unwrap()["trace"]
-        .as_array()
-        .expect("restored trace array");
-    assert!(
-        restored.iter().any(|e| e["message"] == "Call answered"),
-        "original trace event was lost: {restored:?}"
+    let trace = stored_trace_value(&db, call_id).await;
+    let stored = trace
+        .as_str()
+        .expect("trace must stay a sealed string, not a plain array")
+        .to_string();
+    assert_eq!(
+        stored, sealed,
+        "a cipherless append must not clobber the sealed history"
     );
 }
 
-/// Regression test for #4: a transient cipher decode failure during
-/// `append_call_trace` must leave the existing sealed trace intact rather than
-/// falling back to `Vec::new()` and overwriting it with only the new event.
+/// An envelope the cipher cannot open (decode passes the envelope through,
+/// the parsed restore fails) must not become an empty-array rebuild either.
 #[tokio::test]
-async fn append_call_trace_decode_failure_must_not_truncate_sealed_trace() {
-    struct DecodeFailCipher;
-
-    #[async_trait::async_trait]
-    impl rustpbx_crypto::FieldCipher for DecodeFailCipher {
-        fn is_encoded(&self, value: &str) -> bool {
-            RoundTripCipher.is_encoded(value)
-        }
-        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
-            RoundTripCipher.encode_many(values).await
-        }
-        async fn decode_many(&self, _values: &[&str]) -> anyhow::Result<Vec<String>> {
-            Err(anyhow::anyhow!("simulated transient KMS decode failure"))
-        }
-    }
-
+async fn append_call_trace_undecodable_trace_keeps_the_row_untouched() {
     let db = in_memory_db().await;
     create_call_record_table(&db, "rustpbx_call_records")
         .await
         .unwrap();
+    let call_id = "trace-append-undecodable";
+    let sealed = sealed_trace_row(&db, call_id).await;
 
-    let mut record = make_record();
-    record.call_id = "trace-wipe-decode-fail".to_string();
-    record.details.metadata = Some(HashMap::from([(
-        "trace".to_string(),
-        serde_json::json!([
-            {"kind": "Answer", "message": "Call answered", "detail": {"callee": "13812348000"}}
-        ]),
-    )]));
-
-    crate::callrecord::database::persist_call_records_with_cipher(
+    crate::callrecord::database::append_call_trace(
         &db,
-        std::slice::from_ref(&record),
-        &RoundTripCipher,
+        call_id,
+        vec![serde_json::json!({"kind": "recording", "ts": 27645})],
+        Some(&GarbageDecodeCipher),
     )
     .await
     .unwrap();
 
-    let _ = crate::callrecord::database::append_call_trace(
-        &db,
-        &record.call_id,
-        vec![serde_json::json!({"kind": "Recording", "message": "upload done"})],
-        Some(&DecodeFailCipher),
-    )
-    .await;
+    let trace = stored_trace_value(&db, call_id).await;
+    let stored = trace
+        .as_str()
+        .expect("trace must stay a sealed string")
+        .to_string();
+    assert_eq!(
+        stored, sealed,
+        "an undecodable trace must not be rebuilt from an empty array"
+    );
+}
 
-    let mut models = CallRecordEntity::find()
-        .filter(crate::models::call_record::Column::CallId.eq(&record.call_id))
-        .all(&db)
+/// Happy path sentinel: with the cipher the append decodes, extends and
+/// re-seals; one read restores the full history including the new event.
+#[tokio::test]
+async fn append_call_trace_with_a_cipher_appends_and_reseals() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
         .await
         .unwrap();
-    crate::callrecord::decipher_call_record_models(&mut models, &RoundTripCipher).await;
-    let restored = models[0].metadata.as_ref().unwrap()["trace"]
-        .as_array()
-        .expect("restored trace array");
-    assert!(
-        restored.iter().any(|e| e["message"] == "Call answered"),
-        "original trace event was permanently wiped on decode failure: {restored:?}"
+    let call_id = "trace-append-reseal";
+    let sealed_before = sealed_trace_row(&db, call_id).await;
+    let cipher = OpaqueCdrCipher::new();
+
+    crate::callrecord::database::append_call_trace(
+        &db,
+        call_id,
+        vec![serde_json::json!({"kind": "recording", "ts": 27645})],
+        Some(cipher.as_ref()),
+    )
+    .await
+    .unwrap();
+
+    let trace = stored_trace_value(&db, call_id).await;
+    let stored = trace
+        .as_str()
+        .expect("trace must stay sealed after the append")
+        .to_string();
+    assert_ne!(
+        stored, sealed_before,
+        "the recording event must be appended into the envelope"
     );
+    let mut models = CallRecordEntity::find().all(&db).await.unwrap();
+    crate::callrecord::decipher_call_record_models(&mut models, cipher.as_ref()).await;
+    let restored = models[0]
+        .metadata
+        .as_ref()
+        .unwrap()
+        .get("trace")
+        .unwrap()
+        .as_array()
+        .expect("trace restored as the raw array");
+    assert_eq!(restored.len(), 4, "history plus the recording event");
+    assert_eq!(restored[0]["kind"], "dialplan");
+    assert_eq!(restored[3]["kind"], "recording");
+}
+
+/// Review 2026-12-17 P1-3: the file CDR must seal `legTimeline` the way the
+/// database row seals the column — its events carry raw SIP URIs — and the
+/// authorized read must restore the event structure.
+#[tokio::test]
+async fn cdr_json_file_seals_leg_timeline_and_restores_it() {
+    let mut record = make_record();
+    record.call_id = "cipher-file-legtl".into();
+    record.leg_timeline.add_event(
+        "leg-1".to_string(),
+        crate::callrecord::LegTimelineEventType::Added,
+        None,
+        Some(serde_json::json!({"uri": "sip:13812340000@host"})),
+    );
+
+    // Opaque envelopes only: a `e1.cdr.<plaintext>` fake would self-match
+    // the leak assertion (the 2026-12-15 self-review list).
+    let cipher = OpaqueCdrCipher::new();
+    let content = crate::callrecord::format_call_record_ciphered(&record, cipher.as_ref())
+        .await
+        .unwrap();
+    assert!(
+        !content.contains("sip:13812340000"),
+        "legTimeline leaked plaintext into the file"
+    );
+    assert!(
+        content.contains("\"legTimeline\":\"e1.cdr."),
+        "the timeline must travel as one envelope blob"
+    );
+
+    let parsed = crate::callrecord::parse_call_record_ciphered(&content, cipher.as_ref())
+        .await
+        .unwrap();
+    let event = parsed
+        .leg_timeline
+        .events
+        .iter()
+        .find(|event| {
+            event
+                .details
+                .as_ref()
+                .is_some_and(|details| details.get("uri").is_some())
+        })
+        .expect("the timeline event must be restored");
+    assert_eq!(event.details.as_ref().unwrap()["uri"], "sip:13812340000@host");
+    assert_eq!(event.leg_id, "leg-1");
+
+    // Legacy plaintext files parse unchanged through the same entry point.
+    let plain = crate::callrecord::format_call_record(&record).unwrap();
+    let parsed_plain = crate::callrecord::parse_call_record_ciphered(&plain, &RoundTripCipher)
+        .await
+        .unwrap();
+    assert_eq!(parsed_plain.leg_timeline.events.len(), 1);
+}
+
+
+
+/// The serve loop must publish its queue/processing state so the post-drain
+/// artifact flush can tell "settled" from "mid-upload": a slow saver shows
+/// up as `batch_active=true`, and after the last batch the state returns to
+/// `pending == 0 && !batch_active` (the window `flush_artifacts` waits on).
+#[tokio::test]
+async fn test_serve_publishes_flush_state() {
+    struct SlowSaver;
+    #[async_trait::async_trait]
+    impl CallRecordSaver for SlowSaver {
+        async fn save(&self, _records: &[CallRecord]) -> Result<Vec<String>> {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(vec![String::new()])
+        }
+    }
+
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    let manager = CallRecordManager {
+        batch_size: 4,
+        sender: sender.clone(),
+        overflow: None,
+        stats: Arc::new(CallRecordStats::new()),
+        channel_capacity: 8,
+        track_queue_latency: false,
+        cancel_token: CancellationToken::new(),
+        receiver,
+        saver: Box::new(SlowSaver),
+        hooks: vec![],
+        flush_tx: tokio::sync::watch::channel(FlushState::default()).0,
+    };
+    let flush_rx = manager.flush_state();
+    let serve_handle = tokio::spawn(manager.serve());
+
+    sender.send(make_record()).await.unwrap();
+    drop(sender);
+
+    // While the (slow) batch is in flight the state must read busy.
+    let mut saw_batch_active = false;
+    for _ in 0..50 {
+        if flush_rx.borrow().batch_active {
+            saw_batch_active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_batch_active,
+        "slow batch must publish batch_active=true"
+    );
+
+    // After the batch completes the state must settle to idle
+    // (`pending == 0 && !batch_active` — the window flush_artifacts waits on).
+    let mut settled = false;
+    for _ in 0..50 {
+        let s = *flush_rx.borrow();
+        if s.pending == 0 && !s.batch_active {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(settled, "after the last batch the state must settle idle");
+
+    // Terminal publish: once serve() exits (receiver closed), the final
+    // state must be idle AND the sender dropped — a flush observer that
+    // samples after exit settles instead of waiting on a frozen snapshot.
+    let _ = serve_handle.await;
+    let s = *flush_rx.borrow();
+    assert!(
+        s.pending == 0 && !s.batch_active,
+        "terminal state must be idle: {s:?}"
+    );
+    assert!(
+        flush_rx.has_changed().is_err(),
+        "serve exit must drop the flush sender"
+    );
+
+
 }

@@ -1,6 +1,6 @@
 use crate::{
     call::{DialDirection, Location, RoutingState},
-    config::{Config, ProxyConfig, RecordingPolicy, RouteResult, UserBackendConfig},
+    config::{Config, ProxyConfig, RouteResult, UserBackendConfig},
     console::{
         ConsoleState,
         handlers::{bad_request, normalize_optional_string},
@@ -8,7 +8,7 @@ use crate::{
     },
     models::sip_trunk,
     proxy::{
-        data::load_routes_from_db,
+        data::{load_routes_from_db, recording_policy_from_metadata},
         routing::{
             self, SourceTrunk, TrunkDirection, build_source_trunk,
             matcher::{RouteResourceLookup, RouteTrace, match_invite_with_trace},
@@ -703,6 +703,7 @@ fn trunk_config_from_model(model: &sip_trunk::Model) -> Option<routing::TrunkCon
     Some(routing::TrunkConfig {
         refer_replaces: true,
         dest,
+        t38_relay: None,
         outbound_proxy: backup_dest.clone(),
         backup_dest,
         username: model.register_username.clone().filter(|user| !user.trim().is_empty())
@@ -813,12 +814,6 @@ fn push_unique_string(list: &mut Vec<String>, value: String) {
     if !list.iter().any(|existing| existing == &value) {
         list.push(value);
     }
-}
-
-fn recording_policy_from_metadata(value: &JsonValue) -> Option<RecordingPolicy> {
-    value
-        .get("recording")
-        .and_then(|entry| serde_json::from_value::<RecordingPolicy>(entry.clone()).ok())
 }
 
 pub async fn list_dialogs(

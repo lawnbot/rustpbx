@@ -161,6 +161,7 @@ pub async fn dispatch_call_command(
     State(state): State<Arc<ConsoleState>>,
     AuthRequired(user): AuthRequired,
     AxumPath(session_id): AxumPath<String>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<CallCommandPayload>,
 ) -> Response {
     if let Err(resp) = state.require_permission(&user, "callcontrol", "command").await {
@@ -176,7 +177,7 @@ pub async fn dispatch_call_command(
         result = "received",
         "Call command received"
     );
-    dispatch_call_command_inner(&state, &session_id, payload, &user.username).await
+    dispatch_call_command_inner(&state, &session_id, payload, &user.username, &headers).await
 }
 
 pub async fn list_active_calls_inner(
@@ -261,6 +262,7 @@ pub async fn dispatch_call_command_inner(
     session_id: &str,
     payload: CallCommandPayload,
     operator: &str,
+    auth_headers: &axum::http::HeaderMap,
 ) -> Response {
     let action = payload.action_name();
 
@@ -326,6 +328,59 @@ pub async fn dispatch_call_command_inner(
         }
     }
 
+    // 1.5 Rolling handover: calls held by the draining predecessor never
+    // enter this process's active_call_registry — the successor's manifest
+    // knows them. Forward to the predecessor's loopback management listener
+    // (which serves the full console router for its live resources). Mirrors
+    // the AMI predecessor-forward middleware; a gate-passed forward failure
+    // answers 503 (the call IS alive there) — never a misleading 404.
+    {
+        let payload_value = serde_json::to_value(&payload).ok();
+        if let (Some(app), Some(payload_value)) = (state.app_state(), payload_value) {
+            match crate::rolling::maybe_forward_console_command_to_predecessor(
+                &app,
+                session_id,
+                auth_headers,
+                &payload_value,
+            )
+            .await
+            {
+                crate::rolling::ConsoleForwardOutcome::Forwarded(resp) => {
+                    tracing::info!(
+                        audit_event = "call_command",
+                        action = action,
+                        session_id = %session_id,
+                        source = "console_api",
+                        operator = %operator,
+                        result = "forwarded_predecessor",
+                        "Command forwarded to the rolling predecessor"
+                    );
+                    return resp;
+                }
+                crate::rolling::ConsoleForwardOutcome::Unreachable(e) => {
+                    tracing::warn!(
+                        audit_event = "call_command",
+                        action = action,
+                        session_id = %session_id,
+                        source = "console_api",
+                        operator = %operator,
+                        result = "predecessor_unreachable",
+                        error = %e,
+                        "rolling predecessor holds this call but is unreachable"
+                    );
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "message": format!(
+                            "call '{session_id}' is held by the rolling predecessor but is unreachable: {e}"
+                        ) })),
+                    )
+                        .into_response();
+                }
+                crate::rolling::ConsoleForwardOutcome::NotApplicable => {}
+            }
+        }
+    }
+
     // 2. Cluster: locate the node hosting the session and dispatch there.
     // (Previously `#[cfg(feature = "commerce")]`-gated — owner routing is
     // required on EVERY cluster build: CC builds route console control
@@ -350,13 +405,14 @@ pub async fn dispatch_call_command_inner(
                 payload: payload_value,
             };
             match crate::proxy::cluster_forward::routed_op_on_owner(
-                &server.session_registry,
+                &server.forward_registry,
                 &peers,
                 self_node_id.as_deref(),
                 &ami_path,
                 &client,
                 session_id,
                 &op,
+                crate::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
             )
             .await
             {
@@ -479,7 +535,21 @@ async fn route_userdata_to_owner(
         return UserdataRoute::Local;
     };
     if server.active_call_registry.get_handle(session_id).is_some() {
-        return UserdataRoute::Local;
+        // A hit is this node's business only when the local session IS the
+        // root session. An ADOPTED leg (a queue dispatch that took the root's
+        // id on a foreign node) shares the id but not the data ownership:
+        // answering here would serve the leg's view and store leg-side
+        // writes under the root's key, replicating them over the home node's
+        // object (review row 3). The root's owner is the peer this registry
+        // names below.
+        let adopted = server
+            .rwi_gateway
+            .as_ref()
+            .and_then(|gateway| gateway.read().meta_store.get_sync(session_id))
+            .is_some_and(|meta| meta.is_adopted_root_key(session_id));
+        if !adopted {
+            return UserdataRoute::Local;
+        }
     }
 
     let ami_path = get_ami_path(state);
@@ -491,13 +561,14 @@ async fn route_userdata_to_owner(
         crate::proxy::cluster_forward::UserdataOp::Set(payload.clone())
     };
     let outcome = crate::proxy::cluster_forward::routed_op_on_owner(
-        &server.session_registry,
+        &server.forward_registry,
         &peers,
         self_node_id.as_deref(),
         &ami_path,
         &client,
         session_id,
         &op,
+        crate::proxy::cluster_forward::USERDATA_FORWARD_TIMEOUT,
     )
     .await;
 
@@ -645,6 +716,12 @@ pub fn set_call_userdata_inner(
                         crate::rwi::MAX_USER_DATA_BYTES
                     ),
                 ),
+                SetUserDataError::AdoptedLegKey => (
+                    StatusCode::CONFLICT,
+                    "The call id addresses an adopted leg's root: write the root's user data \
+                     on its home node"
+                        .to_string(),
+                ),
             };
             tracing::info!(
                 audit_event = "call_userdata_update",
@@ -705,7 +782,22 @@ fn get_call_userdata_local(state: &Arc<ConsoleState>, session_id: &str) -> Respo
             .into_response();
     };
 
-    let data = gateway.read().get_user_data(&session_id.to_string());
+    let gw = gateway.read();
+    if gw
+        .meta_store
+        .get_sync(session_id)
+        .is_some_and(|meta| meta.is_adopted_root_key(session_id))
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "message": "The call id addresses an adopted leg's root: read the root's user data on its owning node"
+            })),
+        )
+            .into_response();
+    }
+
+    let data = gw.get_user_data(&session_id.to_string());
     Json(json!({ "data": serde_json::Value::Object(data) })).into_response()
 }
 
@@ -747,13 +839,14 @@ async fn query_session_from_peers(state: &ConsoleState, session_id: &str) -> Opt
     let self_node_id = server.cluster_self_addr.as_ref().map(|a| a.to_string());
 
     match crate::proxy::cluster_forward::routed_op_on_owner(
-        &server.session_registry,
+        &server.forward_registry,
         &peers,
         self_node_id.as_deref(),
         &ami_path,
         &client,
         session_id,
         &crate::proxy::cluster_forward::ShowSessionOp,
+        crate::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
     )
     .await
     {
@@ -852,6 +945,145 @@ mod tests {
             &to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap();
         assert_eq!(body["data"]["meta"]["session_id"], "owner-call");
         assert_eq!(body["data"]["node"], "local", "single-node owner must be explicit");
+        app.token().cancel();
+    }
+
+    /// A node that only hosts an ADOPTED leg (a queue dispatch that took the
+    /// root's id on a foreign node) must not answer root-keyed userdata ops
+    /// locally: the root's data belongs to its home node, and a local write
+    /// would replicate the leg's view over the home node's object (review
+    /// row 3). The op routes to the registry-named owner instead.
+    #[tokio::test]
+    async fn userdata_ops_for_an_adopted_leg_route_to_the_owner_node() {
+        let app = crate::app::AppStateBuilder::new().with_config(crate::config::Config {
+            database_url: "sqlite::memory:".into(),
+            cluster: Some(crate::config::ClusterConfig {
+                // Unbound loopback ports: connection refused, never a hang.
+                peers: vec![crate::config::ClusterPeer {
+                    addr: "127.0.0.1".to_string(),
+                    sip_port: 1,
+                    ami_port: 1,
+                }],
+                session_registry_backend: "memory".into(),
+                ..Default::default()
+            }),
+            rwi: Some(Default::default()),
+            ..Default::default()
+        }).with_skip_sip_bind().build().await.unwrap();
+        let state = ConsoleState::initialize(app.db().clone(), crate::config::ConsoleConfig::default(), None)
+            .await.unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+        state.set_sip_server(Some(app.sip_server().inner.clone()));
+        let server = &app.sip_server().inner;
+
+        // The adopted leg: live under the root's id on THIS node, meta says
+        // child leg of the root.
+        const ROOT: &str = "adopted-root-call";
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        server.active_call_registry.upsert(ActiveProxyCallEntry {
+            session_id: ROOT.into(), caller: None, callee: None,
+            direction: "inbound".into(), started_at: chrono::Utc::now(), answered_at: None,
+            status: ActiveProxyCallStatus::Talking,
+        }, SipSessionHandle::new_for_test(ROOT, tx));
+        let gateway = server.rwi_gateway.as_ref().expect("config.rwi wires the gateway");
+        gateway.write().meta_store.insert(
+            ROOT.to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some(ROOT.to_string()),
+                child_leg_role: Some("agent".to_string()),
+                ..Default::default()
+            },
+        );
+        // The shared registry names the PEER as the root's owner.
+        server
+            .session_registry
+            .register(&crate::call::runtime::session_registry::SessionInfo::new(
+                ROOT, "127.0.0.1:1",
+            ))
+            .await
+            .unwrap();
+
+        let route = route_userdata_to_owner(&state, ROOT, &serde_json::Value::Null, true).await;
+        assert!(
+            !matches!(route, UserdataRoute::Local),
+            "an adopted leg must not answer root-keyed userdata ops locally"
+        );
+        // Even if routing falls back to local (e.g. UnknownCall / no peers),
+        // the read terminal refuses to leak the adopted leg's snapshot.
+        let local_resp = get_call_userdata_local(&state, ROOT);
+        assert_eq!(local_resp.status(), StatusCode::CONFLICT);
+        app.token().cancel();
+    }
+
+    /// The userdata forward budget must fit INSIDE the caller's own timeout
+    /// (three seconds in production): a silent owner must not chain a full
+    /// single-cast wait plus a full fan-out wait behind it (perf review
+    /// A062 — the PUT timed out at 3.001s and still landed 46ms later, the
+    /// write result unknown). Silent owner + fan-out against the same peer:
+    /// the whole route must come back structured-unavailable well under the
+    /// caller's budget.
+    #[tokio::test]
+    async fn userdata_forward_budget_survives_a_silent_owner() {
+        // A peer that accepts the request and never answers — the single-cast
+        // wait, then the fan-out probe, both hang on it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = listener.local_addr().unwrap().port();
+        let silent_path = format!(
+            "{}/cluster/get_userdata",
+            crate::config::DEFAULT_AMI_PATH
+        );
+        let app: axum::Router = axum::Router::new().route(
+            &silent_path,
+            axum::routing::post(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                axum::http::StatusCode::OK
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let app = crate::app::AppStateBuilder::new().with_config(crate::config::Config {
+            database_url: "sqlite::memory:".into(),
+            cluster: Some(crate::config::ClusterConfig {
+                peers: vec![crate::config::ClusterPeer {
+                    addr: "127.0.0.1".to_string(),
+                    sip_port: 1,
+                    ami_port: silent_port,
+                }],
+                session_registry_backend: "memory".into(),
+                ..Default::default()
+            }),
+            rwi: Some(Default::default()),
+            ..Default::default()
+        }).with_skip_sip_bind().build().await.unwrap();
+        let state = ConsoleState::initialize(app.db().clone(), crate::config::ConsoleConfig::default(), None)
+            .await.unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+        state.set_sip_server(Some(app.sip_server().inner.clone()));
+        let server = &app.sip_server().inner;
+
+        const CALL: &str = "silent-owner-call";
+        server
+            .session_registry
+            .register(&crate::call::runtime::session_registry::SessionInfo::new(
+                CALL,
+                "127.0.0.1:1",
+            ))
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let route = route_userdata_to_owner(&state, CALL, &serde_json::Value::Null, true).await;
+        let elapsed = started.elapsed();
+        assert!(
+            !matches!(route, UserdataRoute::Local),
+            "a non-hosted call must route out, not answer locally"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(2500),
+            "the userdata forward budget must answer inside the caller's 3s window, took {elapsed:?}"
+        );
         app.token().cancel();
     }
 }

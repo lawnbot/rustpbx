@@ -151,11 +151,6 @@ audio_codecs = ["opus", "pcmu", "pcma", "g729"]
 # are stripped automatically. Defaults to ["H264"] when not set.
 # video_codecs = ["H264"]
 
-# Codec selection strategy for WebRTC endpoints.
-# "performance" (default): avoid transcoding, keep only caller-offered codecs.
-# "quality": prefer Opus > G729 > G722 > G711 (may require transcoding).
-codec_strategy = "performance"
-
 # Enable NAT media latching (helps with RTP behind NAT, default: true)
 enable_latching = true
 
@@ -324,9 +319,6 @@ passthrough_failure = true
 # the call rings until answered or the caller cancels. Per-trunk and per-route
 # `max_ring_time` override this global value. Hot-reloadable (new calls only).
 # max_ring_time = 60
-
-# Maximum items for SIP flow storage (per dialog)
-sip_flow_max_items = 1000
 ```
 
 ### 功能码与功能键同步（`[proxy.feature_codes]`）
@@ -379,7 +371,7 @@ dialog_auth_cache = { enabled = false }
 
 ## 通道容量
 
-控制内部异步通道的容量，这些通道用于传递会话和媒体命令/事件。增大容量可能改善高并发表现，但会消耗更多内存；减小容量可能降低背压延迟。
+控制内部异步通道的容量，这些通道用于传递会话命令和状态变化。增大容量可能改善高并发表现，但会消耗更多内存；减小容量可能降低背压延迟。
 
 ```toml
 [proxy]
@@ -387,16 +379,10 @@ dialog_auth_cache = { enabled = false }
 session_cmd_channel_capacity = 256
 # Session state change channel capacity (default: 256)
 session_state_channel_capacity = 256
-# Media engine command channel capacity (default: 512)
-media_cmd_channel_capacity = 512
-# Media engine event channel capacity (default: 1024)
-media_event_channel_capacity = 1024
 ```
 
 - **`session_cmd_channel_capacity`**：每个 SIP 会话最多待处理命令数（例如挂断、转接、播放）。默认 `256`。
 - **`session_state_channel_capacity`**：每个会话最多待处理状态变化通知数。默认 `256`。
-- **`media_cmd_channel_capacity`**：每个媒体引擎实例最多待处理命令数（例如播放、停止、录音）。默认 `512`。
-- **`media_event_channel_capacity`**：每个引擎实例最多待处理媒体事件数（例如 DTMF、播放完成）。默认 `1024`。
 
 ## DoS 防护
 
@@ -511,6 +497,7 @@ emergency_trunk = "sip:112@sbc.example.com"
 
 - 只有完整的被叫号码在 `numbers` 中才匹配。`0112` 或分机 `6120` 之类的号码不匹配。
 - `numbers` 优先于分机：列表中包含 `112` 时，无法再拨打分机 112。
+- 只检查来自分机的呼叫。来自中继、拨打这些号码的呼叫按正常路由处理，不会被送回中继。
 - `emergency_trunk` 是 SIP URI，不是中继名称。所有匹配的呼叫都会送往该 URI，不会附加所拨号码。
 - 如需外线前缀，或需要保留所拨号码，请改用路由：见[外线前缀与紧急呼叫](04-routing_zh.md#外线前缀与紧急呼叫)。
 

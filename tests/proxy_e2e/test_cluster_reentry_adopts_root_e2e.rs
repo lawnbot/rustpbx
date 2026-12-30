@@ -507,7 +507,24 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     );
     alice2.hangup(&fourth).await?;
     wait_for_owner_removal(owners, &fourth_id).await?;
-    wait_for_owner_removal(owners, &agent_id).await?;
+    if agent_id == ROOT {
+        // An adopted root-key leg does not own `cluster_sessions[ROOT]`: wait
+        // for Node B's local leg handle to tear down, and verify `first` on
+        // Node A still owns `ROOT` until `alice1` hangs up.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry_b.get_handle_by_dialog(&agent_dialog.call_id).is_some() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            owners.lookup_owner_checked(ROOT).await?.as_deref(),
+            Some(root_owner.as_str()),
+            "tearing down an adopted agent leg must not erase the still-live root's owner row"
+        );
+    } else {
+        wait_for_owner_removal(owners, &agent_id).await?;
+    }
 
     alice1.hangup(&first).await?;
     wait_for_owner_removal(owners, ROOT).await?;
@@ -520,6 +537,8 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     wait_for_owner_removal(owners, &third_id).await?;
 
     let mut recorded = std::collections::BTreeSet::new();
+    let mut root_recorded_cdrs = 0usize;
+    let mut root_unrecorded_cdrs = 0usize;
     for _ in 0..5 {
         let cdr = tokio::time::timeout(Duration::from_secs(5), cdrs.recv())
             .await?
@@ -545,7 +564,20 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
                 path.starts_with(recording_dir.path())
                     && path.extension().is_some_and(|ext| ext == "wav")
             });
-        if cdr.call_id == agent_id {
+        if cdr.call_id == agent_id && agent_id == ROOT {
+            // Queue-dispatched agent legs adopt `ROOT` (`agent_id == ROOT`), so
+            // two CDRs share `call_id == ROOT`: Node A's `first` (recorded) and
+            // Node B's adopted child leg (unrecorded under `OwnerRecordsCall`).
+            if let Some(recording_file) = own_recording {
+                assert!(
+                    recording_file.metadata()?.len() >= 44,
+                    "expected finalized WAV"
+                );
+                root_recorded_cdrs += 1;
+            } else {
+                root_unrecorded_cdrs += 1;
+            }
+        } else if cdr.call_id == agent_id {
             // The session the agent's node adopted for the call makes no
             // recording of its own: the call's recording is the dispatching
             // node's (`fourth_id`).
@@ -561,6 +593,13 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
             );
         }
         recorded.insert(cdr.call_id);
+    }
+    if agent_id == ROOT {
+        assert_eq!(
+            (root_recorded_cdrs, root_unrecorded_cdrs),
+            (1, 1),
+            "expected one recorded root CDR (Node A) and one unrecorded adopted-leg CDR (Node B)"
+        );
     }
     assert_eq!(
         recorded,

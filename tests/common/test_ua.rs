@@ -85,6 +85,11 @@ pub struct TestUa {
     state_sender: Option<DialogStateSender>,
     /// Events collected by the background dialog-state pump (see `start`).
     pending_events: Arc<tokio::sync::Mutex<Vec<TestUaEvent>>>,
+    /// Every in-dialog NOTIFY this UA ever received (dialog, sipfrag body,
+    /// Subscription-State) — recorded at arrival, independent of who drains
+    /// `pending_events`. The negative half of the REFER-notify contract: a
+    /// subscription-less dialog must never receive one.
+    notify_log: Arc<tokio::sync::Mutex<Vec<String>>>,
     contact_uri: Option<rsipstack::sip::Uri>,
     /// Store answer SDP per dialog for re-INVITE responses
     answer_sdps: Arc<Mutex<HashMap<DialogId, String>>>,
@@ -123,6 +128,9 @@ pub struct TestUa {
     /// Inbound RTP collector (plaintext, post-SRTP-unprotect) for the
     /// PeerConnection. Attached via [`TestUa::attach_webrtc_rx_tap`].
     webrtc_rx: Option<Arc<WebRtcRxTap>>,
+    /// Endpoint `User-Agent` override, applied before [`TestUa::start`] —
+    /// e.g. a value the PBX's REFER-relay capability probe keys on.
+    user_agent: Option<String>,
 }
 
 /// Media transport mode for a [`TestUa`] with a real rustrtc PeerConnection.
@@ -328,6 +336,7 @@ impl TestUa {
             dialog_layer: None,
             state_sender: None,
             pending_events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            notify_log: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             contact_uri: None,
             answer_sdps: Arc::new(Mutex::new(HashMap::new())),
             received_offer_sdps: Arc::new(Mutex::new(HashMap::new())),
@@ -338,6 +347,7 @@ impl TestUa {
             register_response_headers: Arc::new(Mutex::new(Vec::new())),
             in_dialog_request_headers: Arc::new(Mutex::new(Vec::new())),
             negotiated_answer_sdps: Arc::new(Mutex::new(HashMap::new())),
+            user_agent: None,
             webrtc_pc,
             media_mode,
             transport,
@@ -406,10 +416,14 @@ impl TestUa {
             _ => transport_layer.add_connection(connection),
         }
 
-        let endpoint = EndpointBuilder::new()
+        let mut endpoint_builder = EndpointBuilder::new();
+        endpoint_builder
             .with_cancel_token(self.cancel_token.clone())
-            .with_transport_layer(transport_layer)
-            .build();
+            .with_transport_layer(transport_layer);
+        if let Some(user_agent) = &self.user_agent {
+            endpoint_builder.with_user_agent(user_agent);
+        }
+        let endpoint = endpoint_builder.build();
 
         let incoming = endpoint.incoming_transactions()?;
         let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
@@ -1295,6 +1309,35 @@ impl TestUa {
 
     /// Send SIP REFER request on an established dialog.
     /// Returns the status code of the REFER response (typically 202 Accepted).
+    /// Override the endpoint `User-Agent` (call before [`TestUa::start`]).
+    pub fn set_user_agent(&mut self, user_agent: impl Into<String>) {
+        self.user_agent = Some(user_agent.into());
+    }
+
+    /// Send the final NOTIFY of a REFER this UA accepted — the transferee's
+    /// report on a relayed attended transfer. `sub_state` e.g.
+    /// `"terminated;reason=noresource"`.
+    pub async fn send_refer_notify(
+        &self,
+        dialog_id: &DialogId,
+        status: u16,
+        sub_state: &str,
+    ) -> Result<()> {
+        let dialog_layer = self
+            .dialog_layer
+            .as_ref()
+            .ok_or_else(|| anyhow!("TestUa not started"))?;
+
+        let Some(Dialog::Invite(invite)) = dialog_layer.get_dialog(dialog_id) else {
+            return Err(anyhow!("Dialog not found or not an INVITE dialog: {}", dialog_id));
+        };
+        invite
+            .notify_refer(rsipstack::sip::StatusCode::from(status), sub_state)
+            .await
+            .map_err(|e| e.into_anyhow())?;
+        Ok(())
+    }
+
     pub async fn send_refer(&self, dialog_id: &DialogId, refer_to: &str) -> Result<u16> {
         let dialog_layer = self
             .dialog_layer
@@ -1431,6 +1474,11 @@ impl TestUa {
     }
 
     /// Drain dialog events collected by the background pump (see `start`).
+    /// NOTIFYs received so far (see `notify_log`).
+    pub async fn notifies_received(&self) -> Vec<String> {
+        self.notify_log.lock().await.clone()
+    }
+
     pub async fn process_dialog_events(&self) -> Result<Vec<TestUaEvent>> {
         let events = std::mem::take(&mut *self.pending_events.lock().await);
         Ok(events)
@@ -1625,6 +1673,10 @@ impl TestUa {
                         let state = request.headers.iter()
                             .find(|h| h.name().eq_ignore_ascii_case("Subscription-State"))
                             .map(|h| h.value().to_string()).unwrap_or_default();
+                        let note = format!(
+                            "{:?}: {} / {}", id,
+                            String::from_utf8_lossy(request.body()), state);
+                        self.notify_log.lock().await.push(note);
                         events.push(TestUaEvent::ReferNotify(id.clone(),
                             String::from_utf8_lossy(request.body()).into_owned(), state));
                         debug!("TestUa: Received Notify state for {}", id);

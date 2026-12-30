@@ -629,6 +629,12 @@ pub struct RecordingUploadManager {
     /// See [`RecordingUploadHook::cipher`].
     cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
     cancel_token: CancellationToken,
+    /// Publishes the queue/processing state for the post-drain artifact
+    /// flush — same contract as [`crate::callrecord::FlushState`]:
+    /// `pending` = WAV/JSONL artifacts still queued, `batch_active` = one
+    /// upload in flight. Settled = 0/0 sustained for the flush quiet
+    /// window, or the sender dropped (serve exited).
+    flush_tx: tokio::sync::watch::Sender<crate::callrecord::FlushState>,
 }
 
 const RECORDING_UPLOAD_CHANNEL_CAPACITY: usize = 65_536;
@@ -651,14 +657,22 @@ impl RecordingUploadHook {
     pub fn with_runtime(
         runtime: Arc<RecordingUploadRuntime>,
     ) -> Result<(Self, Option<RecordingUploadManager>, Option<Storage>)> {
-        Self::with_runtime_and_db(runtime, None)
+        // No DB handle: the trace patch never runs, so the cipher value is
+        // irrelevant — identity keeps the required-parameter shape.
+        Self::with_runtime_and_db(runtime, None, Arc::new(rustpbx_crypto::IdentityCipher))
     }
 
     /// Like [`Self::with_runtime`] with a main-DB handle for post-save CDR
     /// trace patches and HTTP `recording_url` write-back.
+    ///
+    /// The field cipher is required, not optional: the CDR saver seals the
+    /// whole `metadata.trace` array with it, so a hook built without one
+    /// could not append (its appends degrade to a no-op on sealed rows).
+    /// Pass the identity cipher when field encryption is off.
     pub fn with_runtime_and_db(
         runtime: Arc<RecordingUploadRuntime>,
         db: Option<sea_orm::DatabaseConnection>,
+        cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
     ) -> Result<(Self, Option<RecordingUploadManager>, Option<Storage>)> {
         // Validate at startup when recording is active (or unspecified in unit
         // tests): broken S3 credentials must fail fast, while an explicitly
@@ -681,8 +695,11 @@ impl RecordingUploadHook {
             runtime: runtime.clone(),
             receiver,
             db: db.clone(),
-            cipher: None,
+            // P1-1: the same handle as the CDR saver — the initial upload
+            // and the retry worker seal trace appends like the saver did.
+            cipher: Some(cipher.clone()),
             cancel_token: CancellationToken::new(),
+            flush_tx: tokio::sync::watch::channel(crate::callrecord::FlushState::default()).0,
         });
 
         Ok((
@@ -691,7 +708,7 @@ impl RecordingUploadHook {
                 rwi_gateway: None,
                 s3_upload_sender: Some(sender),
                 db,
-                cipher: None,
+                cipher: Some(cipher),
             },
             upload_manager,
             upload_storage,
@@ -783,6 +800,13 @@ impl RecordingUploadHook {
 }
 
 impl RecordingUploadManager {
+    /// A watch receiver mirroring the manager's queue/processing state for
+    /// the post-drain artifact flush. Clone BEFORE handing the manager to
+    /// `serve()` (which consumes `self` via `&mut`).
+    pub fn flush_state(&self) -> tokio::sync::watch::Receiver<crate::callrecord::FlushState> {
+        self.flush_tx.subscribe()
+    }
+
     pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
         self.cancel_token = token;
         self
@@ -797,6 +821,13 @@ impl RecordingUploadManager {
     pub async fn serve(&mut self) {
         let mut draining = false;
         loop {
+            // Top-of-loop idle publish: the previous upload finished, the
+            // queue depth is what remains — the flush observer reads this
+            // as "settled" only when it holds for the quiet window.
+            let _ = self.flush_tx.send(crate::callrecord::FlushState {
+                pending: self.receiver.len(),
+                batch_active: false,
+            });
             let pending = if draining {
                 match self.receiver.try_recv() {
                     Ok(pending) => pending,
@@ -815,6 +846,11 @@ impl RecordingUploadManager {
                     }
                 }
             };
+            // Upload in flight (the slow part — S3 PUT of the artifact).
+            let _ = self.flush_tx.send(crate::callrecord::FlushState {
+                pending: self.receiver.len(),
+                batch_active: true,
+            });
             let call_id = pending.call_id.as_deref();
             let resolved = match self.runtime.resolve_targets() {
                 Ok(Some((policy, targets))) => Some((policy, targets)),
@@ -1066,6 +1102,15 @@ impl RecordingUploadManager {
             .await;
             settle_uploaded_local(policy.effective_keep_local_days(), &pending.path, call_id).await;
         }
+        // Terminal state + drop the original sender (replaced with a fresh
+        // one — we cannot move out of `&mut self`): flush observers settle
+        // on sender-drop instead of waiting on a frozen snapshot for the
+        // whole budget.
+        let _ = self.flush_tx.send(crate::callrecord::FlushState {
+            pending: self.receiver.len(),
+            batch_active: false,
+        });
+        self.flush_tx = tokio::sync::watch::channel(crate::callrecord::FlushState::default()).0;
     }
 }
 
@@ -1358,20 +1403,50 @@ impl RecordingRetryWorker {
             let _ = tokio::fs::remove_file(marker_path).await;
             return Ok(());
         }
-        let marker: UploadFailedMarker =
+        let mut marker: UploadFailedMarker =
             serde_json::from_slice(&tokio::fs::read(marker_path).await?)?;
         if marker.attempts >= max_attempts {
+            // Budget exhausted. A long storage outage should not strand the
+            // recording forever: once the marker has been quiet for
+            // `[recording] retry_revival_after_secs`, revive the budget and
+            // let the burst restart at the normal retry cadence. Every retry
+            // failure rewrites the marker (refreshing its mtime), so the
+            // cadence becomes bursts separated by that much cool-down. The
+            // marker's `time` field is deliberately untouched — it anchors
+            // the upload SLA (first failure → success).
+            let revival_secs = policy.effective_retry_revival_after_secs();
+            let quiet_secs = marker_mtime_age_secs(marker_path).await;
+            let revived = revival_secs > 0
+                && quiet_secs.is_some_and(|quiet| quiet >= revival_secs as f64);
+            if !revived {
+                let dest = match policy.effective_recording_type() {
+                    RecordingType::Http => "http",
+                    RecordingType::S3 => "s3",
+                    _ => "unknown",
+                };
+                if let Some(age) = marker_age_secs(&marker)
+                    && age > policy.effective_upload_sla_secs() as f64
+                {
+                    crate::metrics::recording::upload_sla_breach(dest);
+                }
+                return Ok(());
+            }
+            info!(
+                path = %marker_path.display(),
+                attempts = marker.attempts,
+                quiet_secs = ?quiet_secs,
+                "recording upload retry budget revived after quiet window"
+            );
             let dest = match policy.effective_recording_type() {
                 RecordingType::Http => "http",
                 RecordingType::S3 => "s3",
                 _ => "unknown",
             };
-            if let Some(age) = marker_age_secs(&marker)
-                && age > policy.effective_upload_sla_secs() as f64
-            {
-                crate::metrics::recording::upload_sla_breach(dest);
+            crate::metrics::recording::retry_revived(dest);
+            marker.attempts = 0;
+            if let Ok(body) = serde_json::to_vec_pretty(&marker) {
+                let _ = tokio::fs::write(marker_path, body).await;
             }
-            return Ok(());
         }
         let dest = match policy.effective_recording_type() {
             RecordingType::Http => "http",
@@ -1574,6 +1649,19 @@ fn marker_age_secs(marker: &UploadFailedMarker) -> Option<f64> {
     let t = chrono::DateTime::parse_from_rfc3339(&marker.time).ok()?;
     let age = chrono::Utc::now().signed_duration_since(t.with_timezone(&chrono::Utc));
     Some(age.num_milliseconds().max(0) as f64 / 1000.0)
+}
+
+/// Age of the marker FILE, not of the marker's `time` field: every retry
+/// failure rewrites the file (refreshing the mtime) while `time` stays
+/// pinned at the first failure for the SLA. The quiet window for budget
+/// revival reads the mtime. A future mtime (clock step-back) counts as
+/// elapsed — waiting for the wall clock would strand the recording.
+async fn marker_mtime_age_secs(path: &Path) -> Option<f64> {
+    let modified = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+    Some(match std::time::SystemTime::now().duration_since(modified) {
+        Ok(age) => age.as_secs_f64(),
+        Err(_) => f64::INFINITY,
+    })
 }
 
 async fn collect_upload_failed_markers(root: &Path) -> Result<Vec<PathBuf>> {
@@ -2866,6 +2954,7 @@ mod tests {
             db: None,
             cancel_token: CancellationToken::new(),
             cipher: None,
+            flush_tx: tokio::sync::watch::channel(crate::callrecord::FlushState::default()).0,
         };
         let uploader = crate::utils::spawn(async move {
             manager.serve().await;
@@ -3886,6 +3975,7 @@ mod tests {
             db: None,
             cancel_token: CancellationToken::new(),
             cipher: None,
+            flush_tx: tokio::sync::watch::channel(crate::callrecord::FlushState::default()).0,
         };
         let uploader = crate::utils::spawn(async move { manager.serve().await });
         sender
@@ -4054,6 +4144,317 @@ mod tests {
         .expect("no-op for missing row");
     }
 
+    /// Sealing round-trip fake for cross-shape tests: `e1.cdr.<payload>`.
+    struct SealRoundTripCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for SealRoundTripCipher {
+        fn is_encoded(&self, value: &str) -> bool {
+            value.starts_with("e1.cdr.")
+        }
+
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values.iter().map(|v| format!("e1.cdr.{v}")).collect())
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    v.strip_prefix("e1.cdr.")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .collect())
+        }
+    }
+
+    /// Seed the row the way the saver leaves it: the whole trace array
+    /// sealed as one envelope string under [`SealRoundTripCipher`]. Returns
+    /// the sealed string as stored.
+    async fn seed_sealed_trace(db: &DatabaseConnection, call_id: &str) -> String {
+        let history = serde_json::json!([
+            {"kind": "dialplan", "ts": 0},
+            {"kind": "answer", "ts": 15},
+            {"kind": "end", "ts": 27000},
+        ]);
+        let serialized = serde_json::to_string(&history).unwrap();
+        let sealed = format!("e1.cdr.{serialized}");
+        let mut active: crate::models::call_record::ActiveModel =
+            stored_row(db, call_id).await.into();
+        active.metadata = Set(Some(serde_json::json!({"trace": sealed})));
+        active.updated_at = Set(chrono::Utc::now());
+        sea_orm::ActiveModelTrait::update(active, db)
+            .await
+            .expect("seed metadata");
+        sealed
+    }
+
+    /// Open a sealed trace string and return its event array (the sealing
+    /// fake does not transform the payload, so no un-reversing here).
+    fn open_sealed_trace(sealed: &str) -> Vec<serde_json::Value> {
+        let payload = sealed
+            .strip_prefix("e1.cdr.")
+            .expect("trace must stay a sealed string");
+        serde_json::from_str::<serde_json::Value>(payload)
+            .expect("sealed payload must decode to the trace array")
+            .as_array()
+            .expect("trace array")
+            .clone()
+    }
+
+    /// Case 096 through the hook's own seam: the saver sealed the trace, the
+    /// upload hook runs without the cipher, and its append must degrade to a
+    /// no-op instead of writing a fresh one-event array over the history.
+    #[tokio::test]
+    async fn cipherless_upload_append_never_clobbers_a_sealed_trace() {
+        let db = trace_test_db("sealed-append").await;
+        let sealed = seed_sealed_trace(&db, "sealed-append").await;
+
+        append_recording_trace_db(
+            None,
+            Some(&db),
+            Some("sealed-append"),
+            &[recording_trace_event(
+                ErrSeverity::Info,
+                recording_trace_codes::UPLOADED,
+                "uploaded",
+                None,
+                serde_json::Value::Null,
+            )],
+        )
+        .await;
+
+        let row = stored_row(&db, "sealed-append").await;
+        let trace = row.metadata.expect("metadata present")["trace"].clone();
+        let stored = trace
+            .as_str()
+            .expect("trace must stay a sealed string, not a plain array")
+            .to_string();
+        assert_eq!(
+            stored, sealed,
+            "a cipherless hook append must not clobber the sealed history"
+        );
+    }
+
+    /// Vendor acceptance (case 096 follow-up): the HTTP upload FAILURE path
+    /// with the cipher wired must keep the sealed history and append the
+    /// failure event INTO the envelope — not overwrite it.
+    #[tokio::test]
+    async fn upload_failure_preserves_a_sealed_trace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fail-sealed.wav");
+        tokio::fs::write(&path, b"wav-bytes").await.expect("write recording");
+        let policy = RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::Http),
+            url: Some("http://127.0.0.1:1/recording".to_string()),
+            ..Default::default()
+        };
+        let db = trace_test_db("fail-sealed").await;
+        let sealed = seed_sealed_trace(&db, "fail-sealed").await;
+        let runtime = Arc::new(RecordingUploadRuntime::for_policy(Some(policy)));
+        let (hook, _, _) = RecordingUploadHook::with_runtime_and_db(
+            runtime,
+            Some(db.clone()),
+            Arc::new(SealRoundTripCipher),
+        )
+        .expect("hook with db");
+        let now = chrono::Utc::now();
+        let mut record = CallRecord {
+            call_id: "fail-sealed".to_string(),
+            start_time: now - chrono::Duration::seconds(5),
+            answer_time: Some(now - chrono::Duration::seconds(4)),
+            end_time: now,
+            recorder: vec![CallRecordMedia {
+                unique_id: None,
+                track_id: "mixed".to_string(),
+                path: path.to_string_lossy().into_owned(),
+                size: 9,
+                extra: None,
+            }],
+            details: CallDetails::default(),
+            ..Default::default()
+        };
+        hook.on_record_completed(std::slice::from_mut(&mut record))
+            .await
+            .expect("hook should not fail hard");
+
+        let row = stored_row(&db, "fail-sealed").await;
+        let stored = row.metadata.expect("metadata present")["trace"]
+            .as_str()
+            .expect("trace must stay sealed after the failed upload")
+            .to_string();
+        assert_ne!(stored, sealed, "the failure event must be appended");
+        let items = open_sealed_trace(&stored);
+        assert_eq!(items.len(), 4, "history plus the failure event");
+        assert_eq!(items[0]["kind"], "dialplan");
+        assert_eq!(items[3]["code"], "recording.upload_failed");
+    }
+
+    /// Vendor acceptance (case 096 follow-up): the HTTP upload SUCCESS path
+    /// — the shape the customer actually hit — must append into the sealed
+    /// envelope and write the recording URL back.
+    #[tokio::test]
+    async fn upload_success_preserves_a_sealed_trace() {
+        const UPLOADED_URL: &str = "https://recordings.example/sealed-success.wav";
+        let requests = Arc::new(AtomicUsize::new(0));
+        let request_count = requests.clone();
+        let app = axum::Router::new().route(
+            "/recording",
+            axum::routing::post(move |_body: axum::body::Bytes| {
+                let request_count = request_count.clone();
+                async move {
+                    request_count.fetch_add(1, Ordering::Relaxed);
+                    axum::Json(json!({
+                        "status": "success",
+                        "download_url_https": UPLOADED_URL,
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        crate::utils::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sealed-success.wav");
+        tokio::fs::write(&path, b"wav-bytes").await.expect("write");
+        let policy = RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::Http),
+            url: Some(format!("http://{address}/recording")),
+            method: Some("POST".to_string()),
+            file_field: Some("filecontent".to_string()),
+            file_name: Some("{key}".to_string()),
+            content_type: Some("application/octet-stream".to_string()),
+            response_url_path: Some("download_url_https".to_string()),
+            response_success: Some(crate::storage::SuccessRule {
+                path: "status".to_string(),
+                equals: json!("success"),
+            }),
+            ..Default::default()
+        };
+        let db = trace_test_db("success-sealed").await;
+        let sealed = seed_sealed_trace(&db, "success-sealed").await;
+        let runtime = Arc::new(RecordingUploadRuntime::for_policy(Some(policy)));
+        let (hook, _, _) = RecordingUploadHook::with_runtime_and_db(
+            runtime,
+            Some(db.clone()),
+            Arc::new(SealRoundTripCipher),
+        )
+        .expect("hook with db");
+        let now = chrono::Utc::now();
+        let mut record = CallRecord {
+            call_id: "success-sealed".to_string(),
+            session_id: Some("success-sealed".to_string()),
+            start_time: now - chrono::Duration::seconds(8),
+            answer_time: Some(now - chrono::Duration::seconds(7)),
+            end_time: now,
+            recorder: vec![CallRecordMedia {
+                unique_id: None,
+                track_id: "mixed".to_string(),
+                path: path.to_string_lossy().into_owned(),
+                size: 9,
+                extra: None,
+            }],
+            details: CallDetails::default(),
+            ..Default::default()
+        };
+        hook.on_record_completed(std::slice::from_mut(&mut record))
+            .await
+            .expect("hook");
+
+        assert_eq!(requests.load(Ordering::Relaxed), 1, "one upload");
+        let row = stored_row(&db, "success-sealed").await;
+        assert_eq!(row.recording_url.as_deref(), Some(UPLOADED_URL));
+        let stored = row.metadata.expect("metadata present")["trace"]
+            .as_str()
+            .expect("trace must stay sealed after the upload")
+            .to_string();
+        assert_ne!(stored, sealed, "the uploaded event must be appended");
+        let items = open_sealed_trace(&stored);
+        assert_eq!(items.len(), 4, "history plus the uploaded event");
+        assert_eq!(items[3]["code"], "recording.uploaded");
+    }
+
+    /// Vendor acceptance (case 096 follow-up): the RETRY worker uses the
+    /// same cipher; a retry success on a sealed row appends into the
+    /// envelope and keeps the history.
+    #[tokio::test]
+    async fn retry_success_preserves_a_sealed_trace() {
+        use axum::{Router, body::Bytes, routing::post};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("retry-sealed.wav");
+        tokio::fs::write(&path, b"wav-bytes").await.expect("write");
+        let marker = crate::callrecord::upload_failed_marker_path(&path);
+        let body = serde_json::json!({
+            "time": chrono::Utc::now().to_rfc3339(),
+            "address": "http://placeholder",
+            "duration_ms": 1,
+            "error": "previous failure",
+            "attempts": 1,
+            "call_id": "retry-sealed-call",
+        });
+        tokio::fs::write(&marker, serde_json::to_vec_pretty(&body).unwrap())
+            .await
+            .expect("write marker");
+
+        let app = Router::new().route(
+            "/recording",
+            post(|_body: Bytes| async { axum::http::StatusCode::OK }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let db = trace_test_db("retry-sealed-call").await;
+        let sealed = seed_sealed_trace(&db, "retry-sealed-call").await;
+        let policy = RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::Http),
+            path: Some(dir.path().to_string_lossy().into_owned()),
+            url: Some(format!("http://{addr}/recording")),
+            retry_interval_secs: Some(60),
+            ..Default::default()
+        };
+        let worker = RecordingRetryWorker::with_runtime(Arc::new(
+            RecordingUploadRuntime::for_policy(Some(policy)),
+        ))
+        .with_db(db.clone())
+        .with_cipher(Some(Arc::new(SealRoundTripCipher)));
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+
+        assert!(!marker.exists(), "marker cleared after retry success");
+        let row = stored_row(&db, "retry-sealed-call").await;
+        assert_eq!(
+            row.recording_url.as_deref(),
+            Some(format!("http://{addr}/recording").as_str()),
+            "retry success must write the final URL back"
+        );
+        let stored = row.metadata.expect("metadata present")["trace"]
+            .as_str()
+            .expect("trace must stay sealed after the retry")
+            .to_string();
+        assert_ne!(stored, sealed, "the retry event must be appended");
+        let items = open_sealed_trace(&stored);
+        assert_eq!(items.len(), 4, "history plus the retry event");
+        assert_eq!(items[3]["code"], "recording.retry_succeeded");
+        assert_eq!(items[3]["detail"]["attempts"], 2);
+    }
+
     #[tokio::test]
     async fn append_call_trace_batch_merges_multiple_calls_and_duplicate_call_ids() {
         let db = trace_test_db("batch-a").await;
@@ -4130,8 +4531,9 @@ mod tests {
         };
         let db = trace_test_db("upload-fail-trace").await;
         let runtime = Arc::new(RecordingUploadRuntime::for_policy(Some(policy)));
-        let (hook, _, _) = RecordingUploadHook::with_runtime_and_db(runtime, Some(db.clone()))
-            .expect("hook with db");
+        let (hook, _, _) =
+            RecordingUploadHook::with_runtime_and_db(runtime, Some(db.clone()), Arc::new(rustpbx_crypto::IdentityCipher))
+                .expect("hook with db");
         let now = chrono::Utc::now();
         let mut record = CallRecord {
             call_id: "upload-fail-trace".to_string(),
@@ -4205,8 +4607,13 @@ mod tests {
         };
         let db = trace_test_db("http-success-trace").await;
         let runtime = Arc::new(RecordingUploadRuntime::for_policy(Some(policy)));
-        let (hook, _, _) = RecordingUploadHook::with_runtime_and_db(runtime, Some(db.clone()))
-            .expect("hook with db");
+        let (hook, _, _) =
+            RecordingUploadHook::with_runtime_and_db(runtime, Some(db.clone()), Arc::new(rustpbx_crypto::IdentityCipher))
+                .expect("hook with db");
+        let gateway = Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
+        let _events = gateway.read().subscribe_events();
+        let hook = hook.with_rwi_gateway(gateway);
+
         let now = chrono::Utc::now();
         let mut record = CallRecord {
             call_id: "http-success-trace".to_string(),
@@ -4298,6 +4705,7 @@ mod tests {
             db: Some(db.clone()),
             cancel_token: CancellationToken::new(),
         cipher: None,
+        flush_tx: tokio::sync::watch::channel(crate::callrecord::FlushState::default()).0,
         };
         manager.serve().await;
 
@@ -4344,8 +4752,12 @@ mod tests {
         // receiver alive, so `try_send` succeeds — while never serving it
         // means the upload itself never runs, which is exactly the scenario
         // this event covers (queued but never uploaded).
-        let (hook, _manager, _) = RecordingUploadHook::with_runtime_and_db(runtime, Some(db.clone()))
-            .expect("hook with db");
+        let (hook, _manager, _) = RecordingUploadHook::with_runtime_and_db(
+            runtime,
+            Some(db.clone()),
+            Arc::new(rustpbx_crypto::IdentityCipher),
+        )
+        .expect("hook with db");
         let now = chrono::Utc::now();
         let mut record = CallRecord {
             call_id: "s3-queued-trace".to_string(),
@@ -4843,4 +5255,214 @@ mod tests {
             .expect("retry worker task ok");
         server_task.abort();
     }
+
+    /// Shared fixture: a recording + exhausted marker (attempts == max) and
+    /// an HTTP endpoint counting uploads. `marker_age_secs` backdates the
+    /// marker FILE mtime (the revival quiet-window clock); the marker's
+    /// `time` field stays fresh so the SLA branch is silent.
+    async fn revival_fixture(
+        dir: &tempfile::TempDir,
+        revival_secs: u64,
+    ) -> (RecordingRetryWorker, Arc<std::sync::atomic::AtomicUsize>, std::path::PathBuf) {
+        use axum::{Router, body::Bytes, routing::post};
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let path = dir.path().join("revive.wav");
+        tokio::fs::write(&path, b"wav-bytes").await.expect("write recording");
+        let marker = crate::callrecord::upload_failed_marker_path(&path);
+        let body = serde_json::json!({
+            "time": chrono::Utc::now().to_rfc3339(),
+            "address": "http://placeholder",
+            "duration_ms": 1,
+            "error": "previous failure",
+            "attempts": 5,
+            "call_id": "revive-call",
+        });
+        tokio::fs::write(&marker, serde_json::to_vec_pretty(&body).unwrap())
+            .await
+            .expect("write marker");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hit_flag = hits.clone();
+        let app = Router::new().route(
+            "/recording",
+            post(move |_body: Bytes| {
+                let hit_flag = hit_flag.clone();
+                async move {
+                    hit_flag.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr: SocketAddr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let policy = RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::Http),
+            path: Some(dir.path().to_string_lossy().into_owned()),
+            url: Some(format!("http://{addr}/recording")),
+            retry_interval_secs: Some(60),
+            retry_max_attempts: Some(5),
+            retry_revival_after_secs: Some(revival_secs),
+            upload_sla_secs: Some(600),
+            // Keep the source across scans: with the default (delete on
+            // upload success) the first successful retry removes the wav
+            // and the next scan would treat the marker as an orphan.
+            keep_local_days: Some(1),
+            ..Default::default()
+        };
+        let worker = RecordingRetryWorker::with_runtime(Arc::new(
+            RecordingUploadRuntime::for_policy(Some(policy)),
+        ));
+        (worker, hits, marker)
+    }
+
+    fn backdate_marker_mtime(marker: &Path, age_secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(marker)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs),
+            ))
+            .unwrap();
+    }
+
+    /// An exhausted marker inside the quiet window is still skipped —
+    /// revival must not collapse the cool-down into per-tick retries.
+    #[tokio::test]
+    async fn exhausted_marker_inside_the_quiet_window_is_skipped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (worker, hits, marker) = revival_fixture(&dir, 21_600).await;
+
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "budget exhausted and marker fresh: no retry");
+        assert!(marker.exists(), "marker kept");
+    }
+
+    /// After the quiet window the budget revives: the retry fires, and a
+    /// successful upload clears the marker — the stranded recording
+    /// recovers without operator intervention.
+    #[tokio::test]
+    async fn exhausted_marker_is_revived_after_the_quiet_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (worker, hits, marker) = revival_fixture(&dir, 21_600).await;
+        backdate_marker_mtime(&marker, 7 * 3600);
+
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "revived retry fired");
+        assert!(!marker.exists(), "successful retry clears the marker");
+    }
+
+    /// Revival only reopens the budget after the quiet window: a marker
+    /// rewritten by a failed retry (fresh mtime, attempts beyond max) is
+    /// not retried again until the window elapses.
+    #[tokio::test]
+    async fn revived_budget_still_respects_the_next_quiet_window() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (worker, hits, marker) = revival_fixture(&dir, 21_600).await;
+        backdate_marker_mtime(&marker, 7 * 3600);
+
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Simulate another failure after revival: attempts beyond max, but
+        // the marker was just rewritten (fresh mtime).
+        let body = serde_json::json!({
+            "time": chrono::Utc::now().to_rfc3339(),
+            "address": "http://placeholder",
+            "duration_ms": 1,
+            "error": "failed again after revival",
+            "attempts": 6,
+            "call_id": "revive-call",
+        });
+        tokio::fs::write(&marker, serde_json::to_vec_pretty(&body).unwrap())
+            .await
+            .expect("rewrite marker");
+
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "fresh marker mtime inside the quiet window: no second retry"
+        );
+
+        backdate_marker_mtime(&marker, 7 * 3600);
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "next window revives again");
+        assert!(!marker.exists());
+    }
+
+    /// `retry_revival_after_secs = 0` disables revival entirely: an
+    /// exhausted marker is never retried, however old it is.
+    #[tokio::test]
+    async fn revival_disabled_never_retries_an_exhausted_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (worker, hits, marker) = revival_fixture(&dir, 0).await;
+        backdate_marker_mtime(&marker, 30 * 3600);
+
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "revival off: no retry");
+        assert!(marker.exists());
+    }
+
+}
+
+/// The upload manager must publish its flush state like the call-record
+/// manager: idle snapshots at the loop top, busy while an upload is in
+/// flight, and — critically — drop the sender on exit so a flush observer
+/// settles instead of waiting on a frozen snapshot for the whole budget.
+#[tokio::test]
+async fn test_upload_manager_publishes_flush_state_and_drops_sender() {
+    let runtime = Arc::new(RecordingUploadRuntime::for_policy(None));
+    let (hook, manager, _storage) =
+        RecordingUploadHook::with_runtime_and_db(runtime, None, Arc::new(rustpbx_crypto::IdentityCipher))
+            .expect("manager builds without a policy");
+    let mut manager = manager.expect("manager present when the channel is wired");
+
+    let flush_rx = manager.flush_state();
+    assert!(!flush_rx.has_changed().is_err(), "sender alive before serve");
+
+    // The hook owns the queue sender: drop it so the channel closes and
+    // serve() exits — exercising the terminal path.
+    drop(hook);
+    let handle = tokio::spawn(async move { manager.serve().await });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+        .await
+        .expect("serve exits once the channel closes");
+
+    assert!(
+        flush_rx.has_changed().is_err(),
+        "serve exit must drop the flush sender"
+    );
+    let s = *flush_rx.borrow();
+    assert!(
+        s.pending == 0 && !s.batch_active,
+        "terminal state must be idle: {s:?}"
+    );
 }
