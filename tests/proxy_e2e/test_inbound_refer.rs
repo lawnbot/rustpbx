@@ -467,6 +467,8 @@ async fn test_inbound_refer_to_queue_route() {
                     },
                 ],
                 bans: None,
+                database: None,
+                register_presence: false,
                 realtime_presets: None,
                 queue_enricher: None,
                 rtp_config: None,
@@ -2055,6 +2057,8 @@ timeout_action = { type = "repeat" }
             E2eTestServerInject {
                 queue_enricher: None,
                 bans: None,
+                database: None,
+                register_presence: false,
                 realtime_presets: None,
                 rtp_config: None,
                 register_acl: false,
