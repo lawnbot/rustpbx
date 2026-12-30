@@ -40,13 +40,13 @@ fn make_record() -> CallRecord {
     }
 }
 
-async fn in_memory_db() -> DatabaseConnection {
+pub(crate) async fn in_memory_db() -> DatabaseConnection {
     crate::models::connect_db("sqlite::memory:", None)
         .await
         .unwrap()
 }
 
-async fn count_rows(db: &DatabaseConnection, table: &str) -> i64 {
+pub(crate) async fn count_rows(db: &DatabaseConnection, table: &str) -> i64 {
     use sea_orm::{ConnectionTrait, Statement};
     let backend = db.get_database_backend();
     let result = db
@@ -828,6 +828,8 @@ async fn test_database_saver_without_url_needs_main_db() {
             channel_capacity: 2048,
             batch_size: 64,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Database {
                 database_url: None,
@@ -877,6 +879,8 @@ async fn test_local_config_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Local { root: root.clone() },
         })
@@ -905,6 +909,8 @@ async fn test_builder_uses_configured_channel_and_batch_settings() {
             channel_capacity: 17,
             batch_size: 3,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Local {
                 root: tmp.path().to_string_lossy().into_owned(),
@@ -927,6 +933,8 @@ async fn test_http_config_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Http {
                 url: "http://127.0.0.1:1/cdr".to_string(),
@@ -963,6 +971,8 @@ async fn test_s3_config_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::S3 {
                 vendor: crate::config::S3Vendor::Minio,
@@ -994,6 +1004,8 @@ async fn test_database_with_url_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Database {
                 database_url: Some("sqlite::memory:".to_string()),
@@ -1029,6 +1041,8 @@ async fn test_local_saver_does_not_write_to_db() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Local { root: root.clone() },
         })
@@ -1222,51 +1236,6 @@ async fn test_save_with_http_with_media() {
 
 #[tokio::test]
 async fn test_save_with_http_with_custom_headers() {
-    let mut headers = HashMap::new();
-    headers.insert("Authorization".to_string(), "Bearer test_token".to_string());
-    headers.insert("Vendor-Custom-Header".to_string(), "test_value".to_string());
-
-    let record = CallRecord {
-        call_id: "test_call_headers_789".to_string(),
-        start_time: Utc::now(),
-        end_time: Utc::now(),
-        caller: "+1234567890".to_string(),
-        callee: "+0987654321".to_string(),
-        status_code: 200,
-        hangup_reason: Some(CallRecordHangupReason::ByCaller),
-        ..Default::default()
-    };
-
-    let url = "http://httpbin.org/post".to_string();
-
-    let result = HttpCallRecordSaver {
-        storage: crate::storage::Storage::from_http(crate::storage::HttpUploadConfig {
-            url,
-            headers: Some(headers),
-            body_field: Some("calllog.json".to_string()),
-            ..Default::default()
-        })
-        .unwrap(),
-        cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher),
-    }
-    .save(std::slice::from_ref(&record))
-    .await;
-
-    if result.is_ok() {
-        println!(
-            "HTTP upload with headers test passed: {:?}",
-            result.unwrap()
-        );
-    } else {
-        println!(
-            "HTTP upload with headers test failed (expected if no internet): {:?}",
-            result.err()
-        );
-    }
-}
-
-#[tokio::test]
-async fn test_save_with_s3_like_with_custom_headers() {
     let mut headers = HashMap::new();
     headers.insert("Authorization".to_string(), "Bearer test_token".to_string());
     headers.insert("Vendor-Custom-Header".to_string(), "test_value".to_string());
@@ -3934,7 +3903,7 @@ async fn enabled_cipher_end_to_end_normal_flow() {
 }
 
 #[tokio::test]
-async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() {
+async fn test_save_failure_routes_batch_to_overflow_and_completed_hooks_still_run() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3988,6 +3957,7 @@ async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() 
             enriched: enriched.clone(),
             completed: completed.clone(),
         })],
+        flush_tx: tokio::sync::watch::channel(FlushState::default()).0,
     };
 
     let mut r1 = make_record();
@@ -4023,8 +3993,8 @@ async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() 
     assert_eq!(enriched.load(Ordering::SeqCst), 2);
     assert_eq!(
         completed.load(Ordering::SeqCst),
-        0,
-        "on_record_completed must not run for records that failed to save"
+        2,
+        "completed hooks still run for save-failed records: the recording chain must stay intact; their row write-backs are gated off by DatabaseSaveFailed"
     );
 
     let captured = overflow.0.lock().unwrap();
@@ -4719,3 +4689,82 @@ async fn cdr_json_file_seals_leg_timeline_and_restores_it() {
 }
 
 
+
+/// The serve loop must publish its queue/processing state so the post-drain
+/// artifact flush can tell "settled" from "mid-upload": a slow saver shows
+/// up as `batch_active=true`, and after the last batch the state returns to
+/// `pending == 0 && !batch_active` (the window `flush_artifacts` waits on).
+#[tokio::test]
+async fn test_serve_publishes_flush_state() {
+    struct SlowSaver;
+    #[async_trait::async_trait]
+    impl CallRecordSaver for SlowSaver {
+        async fn save(&self, _records: &[CallRecord]) -> Result<Vec<String>> {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(vec![String::new()])
+        }
+    }
+
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    let manager = CallRecordManager {
+        batch_size: 4,
+        sender: sender.clone(),
+        overflow: None,
+        stats: Arc::new(CallRecordStats::new()),
+        channel_capacity: 8,
+        track_queue_latency: false,
+        cancel_token: CancellationToken::new(),
+        receiver,
+        saver: Box::new(SlowSaver),
+        hooks: vec![],
+        flush_tx: tokio::sync::watch::channel(FlushState::default()).0,
+    };
+    let flush_rx = manager.flush_state();
+    let serve_handle = tokio::spawn(manager.serve());
+
+    sender.send(make_record()).await.unwrap();
+    drop(sender);
+
+    // While the (slow) batch is in flight the state must read busy.
+    let mut saw_batch_active = false;
+    for _ in 0..50 {
+        if flush_rx.borrow().batch_active {
+            saw_batch_active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_batch_active,
+        "slow batch must publish batch_active=true"
+    );
+
+    // After the batch completes the state must settle to idle
+    // (`pending == 0 && !batch_active` — the window flush_artifacts waits on).
+    let mut settled = false;
+    for _ in 0..50 {
+        let s = *flush_rx.borrow();
+        if s.pending == 0 && !s.batch_active {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(settled, "after the last batch the state must settle idle");
+
+    // Terminal publish: once serve() exits (receiver closed), the final
+    // state must be idle AND the sender dropped — a flush observer that
+    // samples after exit settles instead of waiting on a frozen snapshot.
+    let _ = serve_handle.await;
+    let s = *flush_rx.borrow();
+    assert!(
+        s.pending == 0 && !s.batch_active,
+        "terminal state must be idle: {s:?}"
+    );
+    assert!(
+        flush_rx.has_changed().is_err(),
+        "serve exit must drop the flush sender"
+    );
+
+
+}

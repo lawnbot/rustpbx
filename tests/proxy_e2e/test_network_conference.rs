@@ -488,7 +488,6 @@ async fn test_blind_refer_from_replacement_leg() {
 /// R1: an attended REFER to an app target runs the in-session hand-off —
 /// no originate, no transfer room; the customer lands in the IVR.
 #[tokio::test]
-#[ignore = "known divergence from 7eb1aeaf adoption semantics (2026-12-18 absorption): agent legs now adopt the logical root instead of splitting, which changes which node's recording gates apply on the in-session-REFER flow - conflicts with our G1 owner-records contract (674f35c2). The adopted leg's node records where the contract says the owner does. Needs a dedicated two-node session to reconcile the recording-ownership markers with the new correlation semantics."]
 async fn test_attended_refer_to_ivr_moves_customer_into_app() {
     let _ = tracing_subscriber::fmt::try_init();
     let port = portpicker::pick_unused_port().unwrap();
@@ -1334,7 +1333,7 @@ async fn test_attended_refer_publishes_the_mq_a_pairing() {
     // A leaves with her own BYEs; U and B keep talking in the transfer room.
     let mut collected = rwi_events_of(&mut rwi_events, "call_transferred");
     assert_eq!(collected.len(), 1, "exactly one confirmed transfer");
-    let mut rest = release_transferor_and_settle(&mut rwi_events, &scene).await;
+    let rest = release_transferor_and_settle(&mut rwi_events, &scene).await;
     collected.extend(
         rest
             .iter()
@@ -1412,7 +1411,7 @@ async fn test_consult_side_attended_refer_publishes_the_same_pairing() {
     assert_eq!(scene.alice.send_refer(&consult, &target).await.unwrap(), 202);
     wait_refer_outcome(&scene.alice, "SIP/2.0 200").await;
 
-    let mut collected = rwi_events_of(&mut rwi_events, "call_transferred");
+    let collected = rwi_events_of(&mut rwi_events, "call_transferred");
     assert_eq!(collected.len(), 1, "exactly one confirmed transfer");
     let rest = release_transferor_and_settle(&mut rwi_events, &scene).await;
     assert!(

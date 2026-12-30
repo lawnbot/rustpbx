@@ -121,6 +121,12 @@ pub struct AppStateInner {
     /// `pub` (not pub(crate)): the rustpbx-cc/wholesale crates re-assemble
     /// `AppStateInner` from a built instance in their test fixtures.
     pub callrecord_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Artifact producers that must settle before the process exits after
+    /// a drain (recordings/CDRs/sipflow uploads, webhook deliveries) — see
+    /// `crate::shutdown::flush_artifacts`. Downstream binaries that bring
+    /// their own call-record plumbing (e.g. zapbx via
+    /// `with_callrecord_sender`) register their producers here too.
+    pub artifact_flush: Arc<crate::shutdown::ArtifactFlushRegistry>,
     /// Audit trail writer: entries for mutating console/API requests and for
     /// AMI/RWI actions. Synchronous, bounded, never blocks the caller.
     pub audit: crate::audit::AuditWriter,
@@ -128,6 +134,12 @@ pub struct AppStateInner {
     /// lifetime of this `AppState`. Compiled in unit tests only.
     #[cfg(test)]
     _test_generated_dir: Option<tempfile::TempDir>,
+    /// Handle for the core scheduled report task, awaited during shutdown so
+    /// the tick loop exits cleanly instead of being aborted with the runtime.
+    pub reporting_rollup_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Shared live `[reporting].enabled` gate used by core and CC scheduled
+    /// report jobs and the console Reports scheduler toggle.
+    pub reporting_gate: Arc<crate::report::gate::ReportingGate>,
 }
 
 impl CoreContext {
@@ -545,6 +557,10 @@ impl AppStateBuilder {
         let mut callrecord_stats = None;
         let mut callrecord_overflow = None;
         let mut callrecord_manager = None;
+        // (archive dir, scan interval secs, per-scan batch) for the fallback
+        // replay worker; filled only when the core-local overflow archive is
+        // in play (no addon override).
+        let mut fallback_replay: Option<(String, u64, usize)> = None;
         let mut recording_upload_manager: Option<RecordingUploadManager> = None;
         // Late-bound handle to the SipFlow wrapper, shared with the call-record
         // upload hooks. Filled in as soon as the SIP server (owning SipFlow)
@@ -636,7 +652,6 @@ impl AppStateBuilder {
                     Some(db_conn.clone()),
                     cipher.cdr.clone(),
                 )?;
-                hook = hook.with_cipher(Some(cipher.cdr.clone()));
                 recording_upload_manager =
                     upload_manager.map(|m| m.with_cipher(Some(cipher.cdr.clone())));
                 if let Some(ref gw) = rwi_gateway {
@@ -648,8 +663,21 @@ impl AppStateBuilder {
             for hook in addon_registry.get_call_record_hooks(&config, &db_conn) {
                 builder = builder.with_hook(hook);
             }
-            if let Some(handler) = addon_registry.get_call_record_overflow_handler(&config) {
-                builder = builder.with_overflow_handler(handler);
+            // An addon override relocates the archive; the core replay
+            // worker only scans the core-local fallback directory.
+            let addon_overflow = addon_registry.get_call_record_overflow_handler(&config);
+            if let Some(handler) = addon_overflow.as_ref() {
+                builder = builder.with_overflow_handler(handler.clone());
+            }
+            if addon_overflow.is_none() {
+                let cdr_config = config.callrecord.clone().unwrap_or_default();
+                fallback_replay = cdr_config.resolved_fallback_dir().map(|dir| {
+                    (
+                        dir.to_string(),
+                        cdr_config.fallback_replay_interval_secs,
+                        cdr_config.fallback_replay_batch,
+                    )
+                });
             }
 
             // Core hook maintaining the lifetime call counters read by
@@ -725,30 +753,29 @@ impl AppStateBuilder {
                 let proxy_config = Arc::new(proxy_config);
                 let call_record_hooks = addon_registry.get_call_record_hooks(&config, &db_conn);
 
-                let bans = match config.security.as_ref() {
-                    Some(security) => {
-                        let mail = config.mail.as_ref().and_then(|mail_config| {
-                            crate::mail::transport_from_config(Some(mail_config))
-                                .map(|transport| (transport, mail_config.to.clone()))
-                        });
-                        match crate::security::BanStore::load(
-                            db_conn.clone(),
-                            security.bans.clone(),
-                            security.alerts.webhook_url.clone(),
-                            mail,
-                        )
-                        .await
-                        {
-                            Ok(store) => Some(
-                                store.with_branding(addon_registry.branding_provider()),
-                            ),
-                            Err(e) => {
-                                tracing::error!("failed to load ban store: {e}");
-                                None
-                            }
-                        }
+                // Security bans are enabled by default even when the config
+                // file has no [security] section; `[security.bans] enabled =
+                // false` opts out at runtime.
+                let security = config.security.clone().unwrap_or_default();
+                let mail = config.mail.as_ref().and_then(|mail_config| {
+                    crate::mail::transport_from_config(Some(mail_config))
+                        .map(|transport| (transport, mail_config.to.clone()))
+                });
+                let bans = match crate::security::BanStore::load(
+                    db_conn.clone(),
+                    security.bans.clone(),
+                    security.alerts.webhook_url.clone(),
+                    mail,
+                )
+                .await
+                {
+                    Ok(store) => {
+                        Some(store.with_branding(addon_registry.branding_provider()))
                     }
-                    None => None,
+                    Err(e) => {
+                        tracing::error!("failed to load ban store: {e}");
+                        None
+                    }
                 };
 
                 // Derive cluster peer SocketAddrs from Config.cluster peers
@@ -885,6 +912,10 @@ impl AppStateBuilder {
             });
         }
 
+        let reporting_gate = Arc::new(crate::report::gate::ReportingGate::new(
+            config.reporting.enabled,
+            config_path.clone(),
+        ));
         let app_state = Arc::new(AppStateInner {
             core: core.clone(),
             sip_server,
@@ -895,7 +926,7 @@ impl AppStateBuilder {
             total_failed_calls: total_failed_calls_counter.clone(),
             uptime: chrono::Utc::now(),
             config_loaded_at,
-            config_path,
+            config_path: config_path.clone(),
             reload_requested: AtomicBool::new(false),
             addon_registry: addon_registry.clone(),
             call_errors: {
@@ -910,6 +941,7 @@ impl AppStateBuilder {
             cluster_config: std::sync::RwLock::new(config.cluster.clone()),
             ami_config: arc_swap::ArcSwap::from_pointee(config.ami.clone()),
             rolling: self.rolling.clone(),
+            artifact_flush: Arc::new(crate::shutdown::ArtifactFlushRegistry::default()),
             outbound_limiter: config
                 .outbound
                 .as_ref()
@@ -926,6 +958,8 @@ impl AppStateBuilder {
             ),
             #[cfg(test)]
             _test_generated_dir: test_generated_dir,
+            reporting_rollup_task: std::sync::Mutex::new(None),
+            reporting_gate,
         });
 
         // Register SIP TLS reloader if TLS is enabled
@@ -936,8 +970,10 @@ impl AppStateBuilder {
             }
         }
 
+        let mut upload_flush_rx = None;
         if let Some(manager) = recording_upload_manager {
             let mut manager = manager.with_cancel_token(core.token.child_token());
+            upload_flush_rx = Some(manager.flush_state());
             crate::utils::spawn(async move {
                 manager.serve().await;
             });
@@ -956,11 +992,70 @@ impl AppStateBuilder {
             });
         }
 
+        let mut cdr_flush_rx = None;
         if let Some(manager) = callrecord_manager {
+            cdr_flush_rx = Some(manager.flush_state());
             let handle = crate::utils::spawn(async move {
                 manager.serve().await;
             });
             *app_state.callrecord_handle.lock().await = Some(handle);
+        }
+
+        // Register one joint post-drain flush hook covering both the
+        // call-record manager and the async S3 recording uploader: settled
+        // only when BOTH queues are empty and neither has a batch/upload in
+        // flight for the quiet window. Observing them jointly eliminates the
+        // registration-order race (CallRecordManager feeds RecordingUploadManager)
+        // and keeps idle shutdown to a single ~2s quiet window instead of ~4s.
+        if cdr_flush_rx.is_some() || upload_flush_rx.is_some() {
+            app_state.artifact_flush.register(Arc::new(move |budget| {
+                let mut cdr_rx = cdr_flush_rx.clone();
+                let mut upload_rx = upload_flush_rx.clone();
+                Box::pin(async move {
+                    // Snapshot the current watch versions before polling so
+                    // any subsequent `0 -> 1 -> 0` burst that completes
+                    // between 250ms polls still flips `has_changed() == Ok(true)`
+                    // and resets the quiet window instead of being missed.
+                    if let Some(rx) = cdr_rx.as_mut() {
+                        let _ = rx.borrow_and_update();
+                    }
+                    if let Some(rx) = upload_rx.as_mut() {
+                        let _ = rx.borrow_and_update();
+                    }
+                    let observe_rx =
+                        |rx: &mut Option<tokio::sync::watch::Receiver<crate::callrecord::FlushState>>| {
+                            match rx.as_mut() {
+                                None => 0,
+                                Some(rx) => match rx.has_changed() {
+                                    Err(_) => 0,
+                                    Ok(true) => rx.borrow_and_update().observe().max(1),
+                                    Ok(false) => rx.borrow().observe(),
+                                },
+                            }
+                        };
+                    crate::shutdown::wait_quiet(
+                        || observe_rx(&mut cdr_rx) + observe_rx(&mut upload_rx),
+                        crate::shutdown::FLUSH_QUIET_PERIOD,
+                        budget,
+                    )
+                    .await;
+                })
+            }));
+        }
+
+        if let Some((dir, interval_secs, batch)) = fallback_replay
+            && interval_secs > 0
+        {
+            let worker = crate::callrecord::fallback_replay::FallbackReplayWorker::new(
+                std::path::PathBuf::from(dir),
+                db_conn.clone(),
+                cipher.cdr.clone(),
+                std::time::Duration::from_secs(interval_secs),
+                batch,
+            );
+            crate::utils::spawn(async move {
+                worker.serve().await;
+            });
         }
 
         // Start RWI webhook handler if configured.
@@ -1014,32 +1109,40 @@ impl AppStateBuilder {
         crate::metrics_sampler::spawn(core.token.child_token());
 
         // ── Daily CDR rollup (rustpbx_cdr_daily) ─────────────────────────
-        // Recomputes today + yesterday aggregates every `cdr_rollup_interval`
-        // seconds (default 300) so the daily trunk report reads aggregates
-        // instead of raw CDRs. 0 turns it off.
+        // Recomputes today + yesterday aggregates via the shared report
+        // scheduler. The `[reporting].enabled` gate is hot-reloaded from
+        // config.toml on each 30s poll; `cdr_rollup_interval` still controls
+        // the run interval when > 0 and 0 disables the job entirely.
         if config.cdr_rollup_interval == 0 {
             tracing::info!("cdr daily rollup disabled (cdr_rollup_interval = 0)");
         } else {
-            let rollup_interval = std::time::Duration::from_secs(config.cdr_rollup_interval);
-            let rollup_db = app_state.db().clone();
+            tracing::info!(
+                instance_id = %crate::utils::instance_id(),
+                reporting_enabled = config.reporting.enabled,
+                "scheduled reporting configuration"
+            );
+            let reporting_gate = app_state.reporting_gate.clone();
+            let rollup_db = crate::report::lock::lock_connection(app_state.db());
             let rollup_cancel = core.token.child_token();
-            crate::utils::spawn(async move {
-                let mut tick = tokio::time::interval(rollup_interval);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                // The first interval tick fires immediately, so the loop's
-                // first iteration rolls up right after boot.
-                loop {
-                    tokio::select! {
-                        _ = rollup_cancel.cancelled() => break,
-                        _ = tick.tick() => {}
-                    }
-                    if let Err(e) =
-                        crate::report::rollup::rollup_recent_days(&rollup_db).await
-                    {
-                        tracing::warn!(error = %e, "cdr daily rollup failed");
-                    }
-                }
+            let run_interval = std::time::Duration::from_secs(config.cdr_rollup_interval);
+            let handle = crate::utils::spawn(async move {
+                crate::report::scheduler::run_periodic_report_job(
+                    "cdr_daily_rollup",
+                    reporting_gate,
+                    rollup_cancel,
+                    std::time::Duration::from_secs(30),
+                    run_interval,
+                    || {
+                        let db = rollup_db.clone();
+                        async move { crate::report::rollup::rollup_recent_days(&db).await }
+                    },
+                )
+                .await;
+                let _ = rollup_db.close().await;
             });
+            if let Ok(mut slot) = app_state.reporting_rollup_task.lock() {
+                *slot = Some(handle);
+            }
         }
 
         // ── Runtime snapshots (locator / capacity watermarks) ────────────
@@ -1174,15 +1277,22 @@ impl AppStateBuilder {
                     .presence_manager
                     .set_cluster_sync(sync.clone());
                 if let Some(ref hub) = app_state.sip_server().inner.cluster_event_hub {
-                    hub.set_cluster_sync(sync);
+                    hub.set_cluster_sync(sync.clone());
                     // Session user data is node-local state (#11): it is never
                     // replicated to peers. The receive side of the old
                     // `user_data` broadcast stays as a no-op for one release so
                     // a mixed-version cluster does not 404 during a rolling
                     // upgrade; nothing on this node sends it any more.
                 }
+                if let Some(ref bans) = app_state.sip_server().inner.bans {
+                    bans.set_cluster_sync(sync);
+                }
                 info!(peer_count = %peer_count, "Cluster AMI sync initialized");
             }
+        }
+
+        if let Some(ref bans) = app_state.sip_server().inner.bans {
+            bans.clone().start_reconcile_task(token.child_token());
         }
 
         // Commerce: verify licenses for all commercial addons at startup and
@@ -1617,8 +1727,37 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
         }
     }
 
+    // Ensure cancellation is signalled before waiting on background tasks so
+    // `CallRecordManager::serve` enters its shutdown drain even if the main
+    // select! exited due to HTTP/SIP server termination.
+    token.cancel();
+
+    // Wait for CallRecordManager to finish draining queued CDRs and flushing
+    // overflow before shutting down addons (which may own the overflow handler).
+    if let Some(handle) = state.callrecord_handle.lock().await.take()
+        && let Err(err) = handle.await
+    {
+        if err.is_cancelled() {
+            warn!("CallRecordManager task was cancelled during shutdown");
+        } else {
+            tracing::error!(error = %err, "CallRecordManager task failed during shutdown");
+        }
+    }
+
     // Shutdown addons (release background tasks, connections, etc.)
     state.addon_registry.shutdown_all().await;
+
+    let rollup_task = state
+        .reporting_rollup_task
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(handle) = rollup_task {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), handle).await {
+            Ok(_) => {}
+            Err(_) => warn!("cdr daily rollup task did not stop within shutdown timeout"),
+        }
+    }
 
     Ok(())
 }

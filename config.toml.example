@@ -155,6 +155,15 @@ database_url = "sqlite://rustpbx.sqlite3"
 #     { addr = "10.0.0.2", sip_port = 5060, ami_port = 8080 },
 # ]
 
+# Scheduled report maintenance on this node: core daily CDR rollup
+# (`rustpbx_cdr_daily`) and CC hourly skill-group stats calibration
+# (`cc_skill_group_hourly_stats`). Disabled by default. Clusters sharing one
+# database should enable it on exactly one node via this file or
+# Console -> Reports -> Scheduled reports. The flag is hot-reloaded from this
+# file on the next scheduler poll.
+[reporting]
+enabled = false
+
 [console]
 #session_secret = "please_change_me_to_a_random_secret"
 base_path = "/console"
@@ -944,15 +953,20 @@ subdirs = "daily"  # "none" | "daily" | "hourly"
 # to = ["ops@example.com"]         # default recipients
 # timeout_secs = 10
 
-# ── Security: auth-failure bans and alerts ────────────────────────────────────
+# ── Security: auth-failure bans, challenge-flood protection and alerts ───────
+# Enabled by default even when this section is absent (hot-reloadable via
+# `POST /ami/v1/reload {"sections":["security"]}` and the console settings page).
 #
-# [security]
 # [security.bans]
-# enabled = true
+# enabled = true                   # false disables counting AND enforcement
 # max_failures = 5                 # failures within window_secs triggers a ban
-# window_secs = 300
-# ban_durations_secs = [300, 900, 3600]   # escalating ban ladder
-# protected_cidrs = ["10.0.0.0/8"]        # never banned
+# window_secs = 600
+# ban_durations_secs = [3600, 86400, 604800]   # escalating ban ladder
+# protected_cidrs = ["10.0.0.0/8"]             # never banned (hot update unblocks)
+# challenge_settle_secs = 15       # unauthenticated 401/407 with no matching
+#                                  # successful retry within this window counts
+#                                  # as one failure; 0 disables this accounting
+# reconcile_interval_secs = 30     # cluster ban-state DB reconcile (0 = off)
 #
 # [security.alerts]
 # webhook_url = "https://hooks.example.com/xyz"   # ban/alert notifications

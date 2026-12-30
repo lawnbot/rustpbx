@@ -578,6 +578,24 @@ impl RollingRuntime {
             && Self::now_ms() - last <= self.config.manifest_fresh_window().as_millis() as i64
     }
 
+    /// Successor side: does the predecessor's live manifest own `call_id`?
+    /// Gated on an active handover window (this process is the successor and
+    /// the manifest is fresh) — a stale or absent manifest answers false.
+    pub fn manifest_owns_call(&self, call_id: &str) -> bool {
+        !self.is_predecessor_role() && self.predecessor_alive() && self.old_call_known(call_id)
+    }
+
+    /// Successor side: loopback base (`http://127.0.0.1:<predecessor_port>`)
+    /// of the predecessor's management listener during an active handover
+    /// window, else None. The listener serves the full console router for
+    /// the predecessor's live resources (see `serve_predecessor_listener`).
+    pub fn predecessor_api_base(&self) -> Option<String> {
+        if self.is_predecessor_role() || !self.predecessor_alive() {
+            return None;
+        }
+        Some(self.predecessor_base())
+    }
+
     fn old_call_known(&self, call_id: &str) -> bool {
         let set = self.old_calls.read().unwrap();
         if set.contains(call_id) {
@@ -850,7 +868,8 @@ impl RollingRuntime {
     pub async fn handle_termination(self: &Arc<Self>, state: &AppState, router: Router) {
         if self.is_predecessor() {
             // Double SIGTERM during the window: join the existing drain.
-            crate::builder::drain_and_stop(state).await;
+            let timeout = state.config().graceful_shutdown_timeout();
+            crate::shutdown::drain_and_stop(state, timeout).await;
             return;
         }
         if !self.successor_heartbeat_fresh() {
@@ -858,7 +877,8 @@ impl RollingRuntime {
                 "rolling: no fresh successor heartbeat — falling back to plain drain \
                  (start the successor container first, then docker stop the predecessor)"
             );
-            crate::builder::drain_and_stop(state).await;
+            let timeout = state.config().graceful_shutdown_timeout();
+            crate::shutdown::drain_and_stop(state, timeout).await;
             return;
         }
         info!("rolling: fresh successor heartbeat — starting handover");
@@ -870,7 +890,8 @@ impl RollingRuntime {
             }
             Err(e) => {
                 warn!(error = %e, "rolling: handover failed — falling back to plain drain");
-                crate::builder::drain_and_stop(state).await;
+                let timeout = state.config().graceful_shutdown_timeout();
+                crate::shutdown::drain_and_stop(state, timeout).await;
             }
         }
     }
@@ -946,15 +967,7 @@ impl RollingRuntime {
         // 14:46:02: 'Drain timeout reached; force exiting with active
         // calls remaining' -> UA 481s on the successor, CDR lost).
         let timeout = Some(self.drain_cap());
-        let drain_pred = || {
-            sip.inner.active_call_registry.count() == 0
-                && !sip.inner.dialog_layer.all_dialog_ids().iter().any(|id| {
-                    matches!(
-                        sip.inner.dialog_layer.get_dialog_with(id),
-                        Some(rsipstack::dialog::dialog::Dialog::Invite(_))
-                    )
-                })
-        };
+        let drain_pred = || crate::shutdown::calls_drained(&sip.inner);
         let mut outcome = crate::shutdown::wait_until_drained(drain_pred, timeout).await;
         if outcome == crate::shutdown::DrainOutcome::Timeout {
             // Hard cap reached: hang up the remaining live calls THROUGH
@@ -964,7 +977,11 @@ impl RollingRuntime {
                 cap_secs = self.drain_cap().as_secs(),
                 "rolling: drain cap reached — hanging up remaining live calls so their CDRs complete"
             );
-            let hung = hangup_remaining_calls(&sip.inner.dialog_layer, &sip.inner.active_call_registry);
+            let hung = crate::proxy::drain::hangup_live_calls_with_details(
+                &sip.inner.dialog_layer,
+                &sip.inner.active_call_registry,
+                "rolling drain cap reached",
+            );
             if hung > 0 {
                 info!(hung, "rolling: remaining live calls hung up through their sessions");
             }
@@ -975,6 +992,14 @@ impl RollingRuntime {
                 .await;
         }
         crate::shutdown::log_drain_outcome(outcome);
+        // Post-drain artifact flush BEFORE the token cancel: the drain-cap
+        // hangups (above) queue their CDRs too, and the last call's
+        // recording/CDR/sipflow uploads run on background tasks that the
+        // cancel + process exit would kill mid-flight. Bounded by
+        // [graceful_shutdown] artifact_flush_secs (default 120s); the
+        // successor already owns the public listeners, so this only
+        // extends the predecessor's loopback-only lifetime.
+        crate::shutdown::flush_artifacts(state).await;
         self.token.cancel();
         info!(
             elapsed_s = started.elapsed().as_secs(),
@@ -1303,53 +1328,6 @@ impl RollingRuntime {
 /// exactly this reason.
 fn live_call_ids(layer: &rsipstack::dialog::dialog_layer::DialogLayer) -> Vec<String> {
     layer.dialog_ids().iter().map(|id| id.call_id.clone()).collect()
-}
-
-/// Hang up the remaining live calls THROUGH their sessions so every CDR
-/// completes before exit — a bare force-exit orphans the in-flight call
-/// and loses its record (dev-1 2026-12-09 14:46:02). The registry indexes
-/// dialog ownership by BARE Call-ID; a DialogId's Display form
-/// (`{call_id}-{local}-{remote}`) never matches those keys, so lookups
-/// must go through the typed identity's `call_id`. Only INVITE dialogs
-/// count (the drain predicate waits on calls, not subscriptions) and
-/// sessions are deduped — caller and callee legs are separate dialogs of
-/// one session and must receive exactly one Hangup.
-fn hangup_remaining_calls(
-    layer: &rsipstack::dialog::dialog_layer::DialogLayer,
-    registry: &crate::proxy::active_call_registry::ActiveProxyCallRegistry,
-) -> usize {
-    let mut sessions: HashSet<String> = HashSet::new();
-    let mut sent = 0usize;
-    for id in layer.dialog_ids() {
-        if !matches!(
-            layer.get_dialog(&id),
-            Some(rsipstack::dialog::dialog::Dialog::Invite(_))
-        ) {
-            continue;
-        }
-        let Some(handle) = registry.get_handle_by_dialog(&id.call_id) else {
-            continue;
-        };
-        if !sessions.insert(handle.session_id().to_string()) {
-            continue;
-        }
-        let _ = handle.send_command(crate::call::domain::CallCommand::Hangup(
-            crate::call::domain::HangupCommand {
-                leg_id: None,
-                cascade: crate::call::domain::HangupCascade::All,
-                initiator: crate::call::domain::HangupInitiator::System {
-                    reason: crate::call::domain::SystemHangupReason::InternalError,
-                    details: Some("rolling drain cap reached".into()),
-                },
-                reason: Some(crate::callrecord::CallRecordHangupReason::BySystem),
-                code: None,
-                rtp_timeout_side: None,
-                trace_detail: None,
-            },
-        ));
-        sent += 1;
-    }
-    sent
 }
 
 /// Legacy bare-key derivation (`{call_id}-…` → everything before the
@@ -2193,6 +2171,90 @@ pub async fn ami_forward_middleware(
     }
 }
 
+/// Console 命令的滚动期转发（L3）的结果。命名对齐
+/// `cluster_forward::OwnerOpOutcome` 的既有语义族。
+pub enum ConsoleForwardOutcome {
+    /// Gate 不适用（非 successor / 窗口未开 / manifest 不含该 call /
+    /// predecessor 已确认死亡）——调用方继续正常回退（cluster / 本地 404）。
+    NotApplicable,
+    /// predecessor 已执行命令，透传其响应。
+    Forwarded(axum::response::Response),
+    /// gate 通过（predecessor 存活且持有该会话）但转发本身失败——
+    /// 必须 503，绝不跌落成误导性的"call not found"。
+    Unreachable(String),
+}
+
+/// Console 命令的滚动期转发（L3）：本地 registry miss 后，若 handover 窗口
+/// 活跃且 predecessor 的 manifest 持有该会话，把命令原样转发到 predecessor
+/// 的 loopback 管理 listener（它挂着完整 console router，drain 期专门服务
+/// 自己的在途资源）。
+pub async fn maybe_forward_console_command_to_predecessor(
+    state: &AppState,
+    session_id: &str,
+    auth_headers: &axum::http::HeaderMap,
+    payload: &serde_json::Value,
+) -> ConsoleForwardOutcome {
+    let Some(rolling) = state.rolling.as_ref() else {
+        return ConsoleForwardOutcome::NotApplicable;
+    };
+    if !rolling.manifest_owns_call(session_id) {
+        return ConsoleForwardOutcome::NotApplicable;
+    }
+    let Some(base) = rolling.predecessor_api_base() else {
+        return ConsoleForwardOutcome::NotApplicable;
+    };
+    let url = format!("{base}/api/calls/active/{session_id}/commands");
+    let mut req = rolling.http.request(axum::http::Method::POST, &url);
+    for (name, value) in auth_headers.iter() {
+        // HOST/CONTENT_LENGTH 由转发目标重建；CONTENT_TYPE 由 .json() 重设。
+        if name == axum::http::header::HOST
+            || name == axum::http::header::CONTENT_LENGTH
+            || name == axum::http::header::CONTENT_TYPE
+        {
+            continue;
+        }
+        req = req.header(name, value);
+    }
+    let started = std::time::Instant::now();
+    let resp = match req.json(payload).timeout(Duration::from_secs(10)).send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            // connect refused = predecessor 进程已退，它的通话随之死亡——
+            // 此时诚实的本地 404 是正确答案；其余传输失败（超时/重置）代表
+            // "无法知道"，必须 503 而非误导性的 call not found。
+            if e.is_connect() {
+                warn!(session_id, error = %e,
+                    "rolling: predecessor gone (connect refused) — its calls ended with it");
+                return ConsoleForwardOutcome::NotApplicable;
+            }
+            warn!(session_id, error = %e, "rolling: console command forward failed");
+            return ConsoleForwardOutcome::Unreachable(e.to_string());
+        }
+    };
+    // reqwest 与 axum 的 http 版本可能不同：经 u16 转换（对齐 AMI 转发中间件）。
+    let status = axum::http::StatusCode::from_u16(resp.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .cloned();
+    let body = resp.bytes().await.unwrap_or_default();
+    info!(
+        session_id,
+        status = status.as_u16(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "rolling: console command forwarded to predecessor"
+    );
+    let mut out = axum::http::Response::builder().status(status);
+    if let Some(ct) = content_type {
+        out = out.header(axum::http::header::CONTENT_TYPE, ct);
+    }
+    match out.body(axum::body::Body::from(body)) {
+        Ok(r) => ConsoleForwardOutcome::Forwarded(r.into_response()),
+        Err(_) => ConsoleForwardOutcome::Unreachable("response rebuild failed".to_string()),
+    }
+}
+
 // ── tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -2470,7 +2532,11 @@ mod tests {
         registry.register_call_id("cap-caller-leg".to_string(), handle.clone());
         registry.register_call_id("a859f71f1a805afa-r2".to_string(), handle);
 
-        let hung = hangup_remaining_calls(&layer, &registry);
+        let hung = crate::proxy::drain::hangup_live_calls_with_details(
+            &layer,
+            &registry,
+            "rolling drain cap reached",
+        );
         assert_eq!(hung, 1, "one session, one Hangup");
         let cmd = cmd_rx
             .try_recv()

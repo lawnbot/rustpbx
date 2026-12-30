@@ -180,6 +180,14 @@ pub struct SipServerInner {
     /// Backend selected by `[cluster].session_registry_backend`; no-op when
     /// cluster is not configured.
     pub session_registry: crate::call::runtime::SessionRegistryRef,
+    /// The SAME registry behind a TTL+LRU read cache, consulted by the
+    /// owner-routed forwarding paths only. Everything that must observe the
+    /// registry the moment this node itself writes it (session lifecycle,
+    /// consult routing, cc owner routing, e2e polling) reads
+    /// `session_registry` directly; the cache exists because a forwarded
+    /// userdata op behind a caller budget of three seconds cannot afford one
+    /// or two shared-DB point queries per request (perf review A060/A062).
+    pub forward_registry: crate::call::runtime::SessionRegistryRef,
     /// Keeps the owning node's sessions alive (single batch update per tick).
     /// Mutex-wrapped so the rolling handover can stop the heartbeat without
     /// owning the server struct (`RollingRuntime::begin_handover`).
@@ -261,6 +269,10 @@ pub struct SipServerBuilder {
     call_router: Option<Box<dyn CallRouter>>,
     module_fns: HashMap<String, FnCreateProxyModule>,
     locator: Option<Box<dyn Locator>>,
+    /// Externally-provided session registry (embedder backend, e.g. an
+    /// embedder-provided registry implementation). Takes precedence over the
+    /// `[cluster].session_registry_backend` selection when set.
+    session_registry: Option<crate::call::runtime::SessionRegistryRef>,
     callrecord_sender: Option<Arc<arc_swap::ArcSwapOption<CallRecordSender>>>,
     callrecord_overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     message_inspectors: Vec<Box<dyn MessageInspector>>,
@@ -332,6 +344,7 @@ impl SipServerBuilder {
             call_router: None,
             module_fns: HashMap::new(),
             locator: None,
+            session_registry: None,
             callrecord_sender: None,
             callrecord_overflow: None,
             message_inspectors: Vec::new(),
@@ -485,6 +498,21 @@ impl SipServerBuilder {
 
     pub fn with_locator(mut self, locator: Box<dyn Locator>) -> Self {
         self.locator = Some(locator);
+        self
+    }
+
+    /// Inject an externally-provided session registry (embedder backend,
+    /// e.g. an embedder-provided backend). Takes precedence over the
+    /// `[cluster].session_registry_backend` selection and works with or
+    /// without `[cluster]` peers — a `NodeHeartbeat` is spawned for the
+    /// injected registry too so its rows stay fresh while the node holds
+    /// live sessions (kept alive through a rolling drain, since the
+    /// heartbeat owns its own cancellation token).
+    pub fn with_session_registry(
+        mut self,
+        registry: crate::call::runtime::SessionRegistryRef,
+    ) -> Self {
+        self.session_registry = Some(registry);
         self
     }
 
@@ -1437,6 +1465,34 @@ impl SipServerBuilder {
                 .as_ref()
                 .map(|a| a.to_string())
                 .unwrap_or_else(|| "local".to_string());
+            // External injection (embedder backend, e.g. an embedder-provided session registry)
+            // registry) takes precedence over `[cluster]`-driven selection
+            // and works without any `[cluster]` config at all.  The
+            // heartbeat keeps the injected rows fresh through a rolling
+            // drain: the heartbeat task owns its own cancellation token,
+            // so it keeps ticking while the predecessor holds calls.
+            if let Some(injected) = self.session_registry.clone() {
+                let heartbeat = self
+                    .cluster_config
+                    .as_ref()
+                    .map(|c| Duration::from_secs(c.session_registry_heartbeat_secs))
+                    .unwrap_or_else(|| Duration::from_secs(30));
+                let live_ids_registry = active_call_registry.clone();
+                let live_call_ids: crate::call::runtime::LiveCallIdsFn =
+                    Arc::new(move || live_ids_registry.live_call_ids());
+                let heartbeat_task = crate::call::runtime::NodeHeartbeat::spawn(
+                    injected.clone(),
+                    node_id,
+                    heartbeat,
+                    live_call_ids,
+                );
+                info!(
+                    backend = "external",
+                    heartbeat_secs = heartbeat.as_secs(),
+                    "session registry: injected backend selected"
+                );
+                (injected, std::sync::Mutex::new(Some(heartbeat_task)))
+            } else {
             match self.cluster_config.as_ref() {
                 Some(cfg) if !cfg.peers.is_empty() => {
                     let ttl = Duration::from_secs(cfg.session_registry_ttl_secs);
@@ -1486,7 +1542,17 @@ impl SipServerBuilder {
                     std::sync::Mutex::new(None),
                 ),
             }
+            }
         };
+        // The forwarding path's cached view of the same registry. Built for
+        // whichever backend was selected (caching a noop/memory backend is
+        // harmless and uniform); `session_registry` itself stays uncached.
+        let forward_registry: crate::call::runtime::SessionRegistryRef =
+            crate::proxy::cluster_forward::CachingSessionRegistry::new(
+                session_registry.clone(),
+                crate::proxy::cluster_forward::REGISTRY_CACHE_TTL,
+                crate::proxy::cluster_forward::REGISTRY_CACHE_CAPACITY,
+            );
 
         // Create trunk health state map BEFORE inner so inner.trunk_health is populated
         // (the health loop itself is spawned after inner since it needs endpoint/cancel_token).
@@ -1585,6 +1651,7 @@ impl SipServerBuilder {
                 .unwrap_or_default(),
             cluster_self_addr,
             session_registry,
+            forward_registry,
             session_registry_heartbeat,
             trunk_health: self.trunk_health.clone(),
             session_hooks: Arc::new(self.session_hooks),
@@ -2465,6 +2532,28 @@ impl SipServerInner {
         if let Some(ref policy) = new_proxy.recording {
             crate::callrecord::recording_upload::RecordingUploadRuntime::validate_policy(policy)?;
         }
+        let security = config.security.clone().unwrap_or_default();
+        crate::security::BanStore::validate_security_config(&security).map_err(|e| anyhow!("{e}"))?;
+
+        let security_changed = if let Some(bans) = self.bans.as_ref() {
+            let old_cfg = bans.config_snapshot();
+            let old_hook = bans.webhook_url_snapshot();
+            let old_sig = format!("{:?}|{:?}", old_cfg, old_hook);
+            let mail = config.mail.as_ref().and_then(|mail_config| {
+                crate::mail::transport_from_config(Some(mail_config))
+                    .map(|transport| (transport, mail_config.to.clone()))
+            });
+            bans.apply_config(&security, mail)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            let new_sig = format!(
+                "{:?}|{:?}",
+                security.bans, security.alerts.webhook_url
+            );
+            old_sig != new_sig
+        } else {
+            false
+        };
 
         let old_proxy = self.proxy_config.load();
         let new_arc = Arc::new(new_proxy.clone());
@@ -2553,6 +2642,9 @@ impl SipServerInner {
             || old.dos_scan_block_duration_secs != new_proxy.dos_scan_block_duration_secs
         {
             parts.push("dos".to_string());
+        }
+        if security_changed {
+            parts.push("security".to_string());
         }
         if old.session_timer != new_proxy.session_timer
             || old.session_timer_always != new_proxy.session_timer_always
