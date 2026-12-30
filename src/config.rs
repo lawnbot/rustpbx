@@ -1884,6 +1884,28 @@ pub enum DndAction {
     Busy,
 }
 
+/// Call park: transfer a call to `park_code`, take it back at any phone with
+/// `retrieve_code`. An empty code disables that function.
+#[derive(Debug, Deserialize, Clone, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CallParkConfig {
+    pub park_code: String,
+    pub retrieve_code: String,
+    /// Seconds until a parked call rings the extension that parked it.
+    /// `0` keeps it parked until somebody retrieves it.
+    pub timeout_secs: u64,
+}
+
+impl Default for CallParkConfig {
+    fn default() -> Self {
+        Self {
+            park_code: "*2".to_string(),
+            retrieve_code: "*1".to_string(),
+            timeout_secs: 120,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(PartialEq, Default)]
@@ -2583,6 +2605,9 @@ pub struct ProxyConfig {
     /// dialog) works regardless.
     #[serde(default)]
     pub pickup_prefix: Option<String>,
+    /// Call park (`[proxy.call_park]`). `None` (default) disables it.
+    #[serde(default)]
+    pub call_park: Option<CallParkConfig>,
     /// Execute inbound blind REFERs (no Replaces) inside the original session
     /// by swapping the B leg (`CallCommand::Transfer` → blind-transfer B2BUA)
     /// instead of originating a new session. One logical call therefore stays
@@ -3579,6 +3604,7 @@ impl Default for ProxyConfig {
             blind_transfer_use_refer: false,
             dnd_action: DndAction::Ignore,
             pickup_prefix: None,
+            call_park: None,
             inbound_refer_in_session: true,
             diversion_headers: false,
             history_info: false,

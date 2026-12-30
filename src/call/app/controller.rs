@@ -852,6 +852,12 @@ impl CallController {
         Ok(())
     }
 
+    /// Ring the extension that parked this call (see [`crate::proxy::park`]).
+    pub fn return_parked_call(&self, extension: String) -> anyhow::Result<()> {
+        self.session
+            .send_command(CallCommand::ReturnParkedCall { extension })
+    }
+
     /// Place the caller (or a specific leg) on hold, optionally with hold music.
     pub async fn hold(
         &self,

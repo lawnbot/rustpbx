@@ -1152,7 +1152,7 @@ impl SipSession {
             if self.meta.transferred && !self.legs.contains_key(&LegId::from("caller")) {
                 // The transferor's BYE may still be in flight, so its dialog
                 // cannot identify the surviving customer yet.
-                if let Some(dialog_id) = self.meta.connected_callee_dialog_id.clone() {
+                if let Some(dialog_id) = self.surviving_customer_dialog_id() {
                     self.pending_hangup.insert(dialog_id);
                 }
             }
@@ -1277,12 +1277,20 @@ impl SipSession {
         let hangup_dialog = if caller_alive {
             self.caller_dialog_id()
         } else {
-            self.meta
-                .connected_callee_dialog_id
-                .clone()
+            self.surviving_customer_dialog_id()
                 .unwrap_or_else(|| self.caller_dialog_id())
         };
         self.pending_hangup.insert(hangup_dialog);
         CommandResult::success()
+    }
+
+    /// The customer who stays when the caller has left. After an application
+    /// handed that customer to a new target, `connected_callee_dialog_id` is
+    /// the target; the leg the application served is still the customer.
+    fn surviving_customer_dialog_id(&self) -> Option<DialogId> {
+        let served = self.app_media_leg.read().clone();
+        served
+            .and_then(|leg| self.legs.get_dialog(&leg).map(|dialog| dialog.id()))
+            .or_else(|| self.meta.connected_callee_dialog_id.clone())
     }
 }

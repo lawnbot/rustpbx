@@ -703,6 +703,25 @@ pub enum CallCommand {
         reply: oneshot::Sender<std::result::Result<(), String>>,
     },
 
+    /// Call park: is this call parked, and by whom?
+    #[serde(skip)]
+    QueryParkedCall {
+        reply: oneshot::Sender<Option<crate::call::app::park::ParkedCall>>,
+    },
+
+    /// Call park: end the hold music and move the parked party into `room`,
+    /// which the retrieving phone's own session joins.
+    #[serde(skip)]
+    RetrieveParkedCall {
+        room: String,
+        reply: oneshot::Sender<std::result::Result<(), String>>,
+    },
+
+    /// Call park: nobody retrieved the call, ring the extension that parked
+    /// it. The call is parked again when that extension does not answer.
+    #[serde(skip)]
+    ReturnParkedCall { extension: String },
+
     /// Join a conference mixer (for supervisor monitor, attended-transfer, or 3-way calling)
     JoinMixer {
         /// Mixer ID / conference room ID
